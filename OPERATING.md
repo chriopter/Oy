@@ -511,6 +511,33 @@ Last, `YO_DIRECT_GONE` out of `oy.env`, and the hub keys, current and spare, out
 before still hold `hub.key`; a restore leaves it out. An app that pins the hub key loses nothing: inside OHTTP it
 never asked for a signature.
 
+### Limits (`[limits]`)
+
+Three limits and two sizes, in `[limits]` for the server and every app, in `[apps.NAME.limits]` for one (spec 4.1):
+
+| Key | Default | |
+|---|---|---|
+| `accounts_per_ip_per_day` | 10 | sign-ups: new accounts by address, at all nodes together |
+| `requests_per_ip_minute` | 3000 | requests by address, at each node; one count for all apps, by the largest any names |
+| `requests_per_device_minute` | 1200 | signed requests of one device, at each node |
+| `new_contacts_per_day` | 20 | messages to strangers: new people a sender writes to; half as many messages to one of them, fifty times as many to one person from everyone |
+| `storage_per_user` | 1 GiB | bytes of photos and videos a person has waiting; twice that a day |
+| `max_pending_per_device` | 15000 | envelopes one device holds |
+
+The names up to 0.10 load too: `anonymous_per_ip_minute`, `signed_per_device_minute`, `request_recipients_per_sender`,
+`blob_bytes_stored_per_user`. A lower `expensive_per_ip_hour` still applies. Registrations, new links and failed
+recoveries share 1200/h per address and app, and cost 30 requests each. Signed attestation challenges and vault
+reports each keep their own 20/h per device. The other old settings (`requests_per_pair`, `push_window_*` and so on)
+are passed over, with one line in the log naming them; take them out when convenient.
+
+**Back to 0.10:** it refuses to start with a key it does not know. As long as a node may go back, keep
+`requests_per_ip_minute` and `requests_per_device_minute` out of its file. Keep `group_size` in the app section only. What oy-deploy writes both know. While a mesh runs both releases, `oy status` says its
+apps are not the same everywhere.
+
+Whether an address meets its limit: `http-429-ip` in `stat`, by the hour, requests refused by address. A sum, no address,
+and more than the messages held: a phone asks again after some seconds. The refusals
+after that (by device, to a stranger, sign-ups) are in `http-429`.
+
 ### Groups past 20 (`group_size`)
 
 `group_size` in `[apps.NAME.limits]` (2 to 100, default 20; another number refuses the start, and `oy check-config` says so

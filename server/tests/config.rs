@@ -147,6 +147,21 @@ fn check_config_refuses_what_the_start_refuses() {
     let (ok, said) = check_config(dir);
     assert!(ok, "{said}");
 
+    // Limits by their names of before load, as `BASE` has one; a limit that is none any more is passed over, and said.
+    for (name, right) in [("requests_per_pair", true), ("expensive_per_ip_day", false)] {
+        fs::write(dir.join("oy.toml"), base.replace("group_size = 8", &format!("{name} = 8"))).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_oy"))
+            .current_dir(dir)
+            .env_clear()
+            .args(["check-config", "--config", "oy.toml"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), right, "{said}");
+        assert!(said.contains(name), "{said}");
+        assert!(!right || said.lines().filter(|line| line.contains(name)).count() == 1, "one line: {said}");
+    }
+
     // A group size no group can have, or more than the software takes: refused, not quietly another.
     for (size, right) in [(0, false), (1, false), (101, false), (2, true), (100, true)] {
         let sized = base.replace("group_size = 8", &format!("group_size = {size}"));

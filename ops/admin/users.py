@@ -630,7 +630,7 @@ COUNTER_KINDS = (
     "account-gone", "bot-yo", "bot-media", "push-folded", "push-paced", "crash", "error", "yo-out-bot", "latency-10m",
     "latency-1h", "latency-6h", "latency-24h", "deliveries", "vault-not-offered", "vault-migrated", "vault-failed", "push-token-rejected",
     "group-send", "group-send-accounts", "group-back-devices", "group-back-old", "group-back-full", "group-back-unknown",
-    "group-back-later", "group-alone")
+    "group-back-later", "group-alone", "http-429-ip")
 COUNTER_SQL = ("(key = '' AND (metric IN (" + ",".join(f"'{k}'" for k in COUNTER_KINDS) + ") OR metric GLOB 'bot-media:*'"
                " OR metric GLOB 'rtt-*' OR metric GLOB 'http-5xx:*' OR metric GLOB 'diagnostics:*') OR metric = 'diag')")
 

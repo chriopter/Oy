@@ -2,7 +2,7 @@
 
 use crate::apps::App;
 use crate::error::{failed, refuse, Refusal, Res};
-use crate::request::{bad, path_id, Auth, Hubs, Peer};
+use crate::request::{bad, path_id, Auth, Hubs};
 use crate::{now_ms, Hub};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -382,8 +382,7 @@ pub(crate) async fn get_group_auth(State(hub): Hubs, Auth(device, _): Auth) -> R
 }
 
 /// A group request as it came (spec 3.4): anonymous, on the connection that names no account, the zkgroup proof in
-/// its body all that authorises it, limited by its address; or signed, as apps before 2026-11-24 send it (limited
-/// by its device then). A signature that is there must hold.
+/// its body all that authorises it; or signed, as apps before 2026-11-24 send it (limited by its device then). A signature that is there must hold.
 pub(crate) struct GroupAsk {
     body: Bytes,
     /// Signed: its account's app; anonymous: the one it names.
@@ -394,11 +393,6 @@ impl axum::extract::FromRequest<std::sync::Arc<Hub>> for GroupAsk {
     type Rejection = Refusal;
 
     async fn from_request(request: axum::extract::Request, hub: &std::sync::Arc<Hub>) -> Res<Self> {
-        let peer = request
-            .extensions()
-            .get::<Peer>()
-            .map(|axum::extract::ConnectInfo(peer)| *peer)
-            .ok_or_else(|| failed(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
         let (parts, body) = request.into_parts();
         let most = crate::request::body_limit(&parts.method, parts.uri.path());
         let body = axum::body::to_bytes(body, most).await.map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE))?;
@@ -410,9 +404,8 @@ impl axum::extract::FromRequest<std::sync::Arc<Hub>> for GroupAsk {
         hub.db.fresh_within(crate::mail::READ_POINT_AGE).await?;
         let app = match parts.headers.contains_key(oyip::net::request::HEADER_DEVICE) {
             true => hub.signed(&parts.method, &parts.uri, &parts.headers, &body).await?.app,
-            // Anonymous: limited by its address, as every unsigned request (spec 4.1).
             // An app this hub does not have: said so, a bare `404` is "no such group".
-            false => hub.limit_anonymous(peer, &parts.headers).map_err(|refusal| match refusal {
+            false => hub.request_app(&parts.headers).map_err(|refusal| match refusal {
                 Refusal(StatusCode::NOT_FOUND, _) => Refusal(StatusCode::NOT_FOUND, api::REFUSED_APP.to_vec()),
                 other => other,
             })?,
@@ -1150,24 +1143,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// Audit M1: group requests go anonymous (the zkgroup proof all that authorises them, spec 3.4), counted by
-    /// address in the one anonymous bucket (spec 4.1); a signed one, as apps before send it, is still taken and
-    /// counted by its device, and a signature that is there must hold.
+    /// Audit M1: group requests go anonymous (the zkgroup proof all that authorises them, spec 3.4); a signed one, as
+    /// apps before send it, is still taken and counted by its device, and a signature that is there must hold.
     #[tokio::test]
-    async fn group_requests_go_anonymous_and_anonymous_ones_count_by_address() {
+    async fn group_requests_go_anonymous_or_signed() {
         use axum::{body::Body, extract::ConnectInfo, http::Request};
         use std::net::SocketAddr;
         use tower::ServiceExt;
-        let limits = crate::config::Limits { anonymous_per_ip_minute: 3, ..crate::config::Limits::unlimited() };
-        let hub = Hub::new(
-            {
-                let mut c = Config { limits: limits.clone(), ..Config::for_tests() };
-                c.yo_mut().limits = limits;
-                c
-            },
-            Arc::new(crate::push::Recorder::default()),
-        )
-        .unwrap();
+        let hub = Hub::new(Config::for_tests(), Arc::new(crate::push::Recorder::default())).unwrap();
         // Ann's device, registered, for the signed requests of apps before.
         let pair = libsignal_protocol::KeyPair::generate(&mut rand::rng());
         let auth_key: [u8; 32] = pair.public_key.public_key_bytes().try_into().unwrap();
@@ -1216,16 +1199,11 @@ pub(crate) mod tests {
             || oyip::encode(&api::GroupRequest { auth: auth(&hub, &ann, &secret), revision: 0, actions: vec![] });
         let ip = [192, 0, 2, 1];
         assert_eq!(send("PUT", path.clone(), body, ip, false).await, StatusCode::OK, "made, anonymously");
-        for _ in 0..2 {
-            assert_eq!(send("POST", path.clone(), fetch(), ip, false).await, StatusCode::OK);
-        }
-        assert_eq!(send("POST", path.clone(), fetch(), ip, false).await, StatusCode::TOO_MANY_REQUESTS, "by address");
+        assert_eq!(send("POST", path.clone(), fetch(), ip, false).await, StatusCode::OK);
         let (other, body) = made(2);
         let other_path = api::group_path(&other.get_group_identifier());
-        assert_eq!(send("PUT", other_path.clone(), body.clone(), ip, false).await, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(send("PUT", other_path, body, ip, true).await, StatusCode::OK, "signed: by the device");
-        assert_eq!(send("POST", path.clone(), fetch(), [192, 0, 2, 2], false).await, StatusCode::OK, "another address");
-        assert_eq!(send("POST", path.clone(), fetch(), ip, true).await, StatusCode::OK, "signed: not by address");
+        assert_eq!(send("PUT", other_path, body, ip, true).await, StatusCode::OK, "signed");
+        assert_eq!(send("POST", path.clone(), fetch(), ip, true).await, StatusCode::OK, "signed");
         // A signature there that does not hold: refused, not taken as anonymous.
         let mut forged = Request::post(&path)
             .header(oyip::net::request::HEADER_DEVICE, oyip::b64(&[1; 16]))
@@ -1239,7 +1217,7 @@ pub(crate) mod tests {
         let stranger = api::GroupRequest { auth: auth(&hub, &[2; 16], &secret), revision: 0, actions: vec![] };
         let status = send("POST", path.clone(), oyip::encode(&stranger), [192, 0, 2, 4], false).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        // Credentials: anonymous, counted by address.
+        // Credentials: anonymous.
         let context = test_public().create_profile_key_credential_request_context(
             random(),
             aci(&ann),
@@ -1250,11 +1228,7 @@ pub(crate) mod tests {
             request: zkgroup::serialize(&context.get_request()).into(),
         });
         let ip = [192, 0, 2, 5];
-        for _ in 0..3 {
-            assert_eq!(send("POST", api::GROUP_CREDENTIAL.into(), asked.clone(), ip, false).await, StatusCode::OK);
-        }
-        let status = send("POST", api::GROUP_CREDENTIAL.into(), asked.clone(), ip, false).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send("POST", api::GROUP_CREDENTIAL.into(), asked.clone(), ip, false).await, StatusCode::OK);
         assert_eq!(send("POST", api::GROUP_CREDENTIAL.into(), asked, ip, true).await, StatusCode::OK, "signed");
         hub.closing.send_replace(true);
     }

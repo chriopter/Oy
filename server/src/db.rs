@@ -220,7 +220,7 @@ pub struct Wake {
     pub push_token: Vec<u8>,
     /// A bot's device (`is_bot`): its Yos are counted apart (`yo-in-bot`, 1).
     pub bot: bool,
-    /// Envelopes waiting for the device (unfetched) after this delivery: past `push_backlog` its pushes slow down.
+    /// Envelopes waiting for the device (unfetched) after this delivery: past 50 its pushes slow down.
     pub waiting: u32,
     /// Its account's app: whose push credentials, texts and pacing wake it.
     pub app: String,
@@ -371,6 +371,15 @@ pub struct BlobQuota {
     pub bytes_per_day: u64,
     /// Bytes of the user's blobs not yet fetched by all, at any time.
     pub stored: u64,
+}
+
+impl BlobQuota {
+    /// All of it from one number (`Limits::storage_per_user`): so much waiting, twice that a day, and a file for each
+    /// 512 KiB of it (small ones cost the disk more than their bytes). 1 GiB: 2 GiB and 2048 files a day.
+    pub fn of(storage: u64) -> Self {
+        let files = (storage / (512 * 1024)).clamp(1, u32::MAX.into());
+        BlobQuota { per_day: files as u32, bytes_per_day: storage.saturating_mul(2), stored: storage }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -929,16 +938,10 @@ pub fn served_in_mesh(rows: &[(String, String, String)], members: &[String], app
     rows.iter().any(|(node, names, _)| members.contains(node) && names.split(',').any(|name| name == app))
 }
 
-/// The most any app allows one user (its blob quota, field by field): what the mesh's upload trigger holds (its
-/// `blob_limits`), a last line behind each app's own quota, which every upload meets first (`blob_quota_left`).
+/// The most any app allows one user: what the mesh's upload trigger holds (its `blob_limits`), a last line behind each
+/// app's own quota, which every upload meets first (`blob_quota_left`).
 pub fn most_blob_quota<'a>(limits: impl Iterator<Item = &'a crate::config::Limits>) -> BlobQuota {
-    let mut most = BlobQuota { per_day: 0, bytes_per_day: 0, stored: 0 };
-    for quota in limits.map(crate::config::Limits::blob_quota) {
-        most.per_day = most.per_day.max(quota.per_day);
-        most.bytes_per_day = most.bytes_per_day.max(quota.bytes_per_day);
-        most.stored = most.stored.max(quota.stored);
-    }
-    most
+    BlobQuota::of(limits.map(|limits| limits.storage_per_user).max().unwrap_or(0))
 }
 
 fn write_blob_limits(tx: &Transaction<'_>, node: &str, quota: &BlobQuota) -> rusqlite::Result<()> {

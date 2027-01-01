@@ -550,7 +550,7 @@ impl Pusher {
     /// NORMAL. UnifiedPush: `{KEY:1,"urgent":true|false}` encrypted to the device (RFC 8291, `webpush.rs`), TTL
     /// 86400, Urgency high/normal.
     /// The alert, sound and category are the app's (`PushText`).
-    /// Pacing (one push per device per window, backlog interval) is the caller's: `config.rs`, `push_window_*`.
+    /// Pacing (one push per device per window, backlog interval) is the caller's: `Hub::push_window`.
     /// `id`: this push's (`push_id`), the same when it goes again.
     pub async fn wake(&self, platform: u8, token: &[u8], urgent: bool, id: &str) -> Outcome {
         let Ok(token) = std::str::from_utf8(token) else { return Outcome::TokenInvalid };

@@ -5,8 +5,8 @@ use crate::db::{BlobClose, BlobPut, Db};
 use crate::error::{failed, refuse, Refusal, Res};
 use crate::limiter::{take_place, Place, Places};
 use crate::now_ms;
-use crate::request::{b64_array, bad, header, octets, path_id, query, Hubs, Peer, DAY_MS};
-use axum::extract::{ConnectInfo, Path, State};
+use crate::request::{b64_array, bad, header, octets, path_id, query, Hubs, DAY_MS};
+use axum::extract::{Path, State};
 use axum::http::header::CONTENT_LENGTH;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
@@ -567,9 +567,10 @@ async fn admit_upload(
         .blocking(move |hub| {
             // The operator's bot accounts upload without a quota of their own (only the disk's room holds them).
             let quota = match hub.bot(&device.user_id) {
-                Some(_) => crate::config::Limits::unlimited().blob_quota(),
-                None => device.app.config.limits.blob_quota(),
+                Some(_) => crate::config::Limits::unlimited().storage_per_user,
+                None => device.app.config.limits.storage_per_user,
             };
+            let quota = crate::db::BlobQuota::of(quota);
             // One app's blobs at its `totals.blob_bytes`: no more of its uploads, whatever the others leave free.
             if let Some(most) = device.app.config.total_blob_bytes {
                 if hub.db.blob_bytes_of(device.app.name())?.saturating_add(size) > most {
@@ -813,13 +814,8 @@ pub(crate) async fn put_blob(
 }
 
 /// `GET /v1/blobs/{id}`, anonymous: spends only the GET budget; a cut-off stream gives it back (`Taken`).
-pub(crate) async fn get_blob(
-    State(hub): Hubs,
-    ConnectInfo(peer): Peer,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Res<Response> {
-    let app = hub.limit_anonymous(peer, &headers)?;
+pub(crate) async fn get_blob(State(hub): Hubs, headers: HeaderMap, Path(id): Path<String>) -> Res<Response> {
+    let app = hub.request_app(&headers)?;
     let id: BlobId = path_id(&id)?;
     // Its retention is its uploader's app's, the one the request names (else none such): `owned`.
     let ttl = app.config.limits.blob_ttl_days * DAY_MS;
@@ -892,12 +888,11 @@ pub(crate) async fn fetchable(hub: &crate::Hub, app: &crate::apps::App, id: &Blo
 /// `DELETE /v1/blobs/{id}`, anonymous like GET: one fetch stored for good; the last removes the blob.
 pub(crate) async fn delete_blob(
     State(hub): Hubs,
-    ConnectInfo(peer): Peer,
     uri: Uri,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Res<StatusCode> {
-    let app = hub.limit_anonymous(peer, &headers)?;
+    let app = hub.request_app(&headers)?;
     let id: BlobId = path_id(&id)?;
     let ttl = app.config.limits.blob_ttl_days * DAY_MS;
     // One that is no tag is refused, never counted as an acknowledgement without.

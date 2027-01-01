@@ -296,12 +296,7 @@ fn check_config(config_arg: Option<&str>) -> Result<String, String> {
     let base = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
     let apps = load_apps(Some(&file), &base)?;
     // As `Hub::open` takes them: each app's certificate and zk params, one trust root, a key id each.
-    oy_hub::apps::Apps::build(
-        &apps,
-        Arc::new(push::Https::default()),
-        None,
-        server_limits(Some(&file)).request_hour_ms,
-    )?;
+    oy_hub::apps::Apps::build(&apps, Arc::new(push::Https::default()), None)?;
     let services = service_config(Some(&file), &base)?;
     let node = node_config_path(Some(&path)).ok_or_else(|| "no murmur.toml".to_owned())?;
     let id = oy_hub::ops::check_node_config(&node).map_err(|e| e.to_string())?;
@@ -332,18 +327,7 @@ fn server_limits(file_config: Option<&oy_hub::config::HubConfigFile>) -> Limits 
     let mut limits =
         if var("YO_LIMITS").as_deref() == Some("unlimited") { Limits::unlimited() } else { Limits::default() };
     if let Some(c) = file_config {
-        if let Some(n) = c.limits.accounts_per_ip_per_day {
-            limits.accounts_per_ip_per_day = n;
-        }
-        if let Some(n) = c.limits.new_contacts_per_day {
-            limits.request_recipients_per_sender = n.into();
-        }
-        if let Some(n) = c.limits.storage_per_user {
-            limits.blob_bytes_stored_per_user = n;
-        }
-        if let Some(n) = c.limits.max_pending_per_device {
-            limits.max_pending_per_device = n;
-        }
+        c.limits.apply(&mut limits);
     }
     limits
 }
@@ -463,7 +447,8 @@ fn load_apps(
     Ok(apps)
 }
 
-/// `group_size` of `[apps.NAME.limits]`: what a group can have and the software takes, `GROUP_SIZE` when not set.
+/// `group_size` of `[apps.NAME.limits]`: what a group can have and the software takes, `GROUP_SIZE`
+/// when not set.
 fn group_size(value: Option<usize>) -> Result<usize, String> {
     match value.unwrap_or(GROUP_SIZE) {
         n @ 2..=MAX_GROUP => Ok(n),

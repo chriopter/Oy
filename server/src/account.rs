@@ -373,9 +373,9 @@ pub(crate) async fn get_username(
     let app = hub.request_app(&headers);
     let mut least = app.as_ref().map_or(crate::config::NAME_MIN, |app| Hub::name_min(app, false));
     let answer = async {
-        let app = hub.limit_anonymous(peer, &headers)?;
-        // Looked for only where it decides the minimum, and only once the address's limit passed: the challenge may
-        // be another node's, found after a read barrier.
+        let app = hub.request_app(&headers)?;
+        // Looked for only where it decides the minimum: the challenge may be another node's, found after a read
+        // barrier.
         if let Some(challenge) = crate::attest::named_challenge(&headers).filter(|_| app.config.name_attest) {
             if hub.challenge_open(&app, &challenge).await? {
                 least = Hub::name_min(&app, true);
@@ -411,6 +411,9 @@ pub(crate) async fn put_prekeys(State(hub): Hubs, Auth(device, body): Auth) -> R
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Lookups that hand out prekeys (starting sessions), by device a day: others' one-time keys are not used up.
+const LOOKUPS_A_DAY: u32 = 5000;
+
 /// `POST /v1/lookup` (spec 3.1): who a handle is.
 pub(crate) async fn post_lookup(State(hub): Hubs, headers: HeaderMap, Auth(device, body): Auth) -> Res<Vec<u8>> {
     let request: api::Lookup = decode(&body)?;
@@ -423,7 +426,7 @@ pub(crate) async fn post_lookup(State(hub): Hubs, headers: HeaderMap, Auth(devic
     let after = request.except.first().filter(|_| request.flags & api::LOOKUP_LATE != 0);
     // One without prekeys counts as any signed request.
     if take {
-        hub.limit_signed(&device, "lookup", &device.device_id, device.app.config.limits.lookup_per_device_day, DAY)?;
+        hub.limit_signed(&device, "lookup", &device.device_id, LOOKUPS_A_DAY, DAY)?;
     }
     let found = hub
         .db
@@ -770,7 +773,7 @@ pub(crate) async fn get_backup(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Res<Vec<u8>> {
-    // Only failures spend the address's limit.
+    // Only failures spend the extra tokens and the hourly limit.
     let not_found = || match hub.limit_expensive(peer, &headers) {
         Ok(_) => refuse(StatusCode::NOT_FOUND),
         Err(limited) => limited,

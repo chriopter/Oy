@@ -8,12 +8,16 @@
 listen = "127.0.0.1:8080"
 # node_number = 8   # a node named other than hub-N: its number, 0 to 1023, never one the mesh had (OPERATING.md)
 
-# The server's own limits and every app's defaults.
+# The server's own limits and every app's defaults: sign-ups, requests, messages to strangers (spec 4.1).
 [limits]
 accounts_per_ip_per_day = 10
-new_contacts_per_day = 20
-storage_per_user = 1073741824  # bytes
-# max_pending_per_device = 15000  # envelopes one device holds; a full one gets no copy, its account's others do
+# requests_per_ip_minute = 3000       # one bucket for all apps, as large as the largest any names
+# requests_per_device_minute = 1200
+new_contacts_per_day = 20             # new people a sender writes to; 10 messages to one, 1000 to one from all
+# Sizes: bytes of photos a person has waiting (twice that a day), and envelopes one device holds; a full one gets no
+# copy, its account's others do.
+storage_per_user = 1073741824
+# max_pending_per_device = 15000
 
 [mail]
 enabled = true
@@ -41,7 +45,7 @@ attest = false                # true: min_attested with a valid attestation, min
 # min_attested = 4
 # min_unattested = 8
 
-[apps.yo.limits]          # any of the rates and quotas; group_size 2 to 100
+[apps.yo.limits]          # any of [limits] for this app; group_size 2 to 100
 group_size = 20
 
 [apps.yo.totals]          # the app at most, whatever the others leave free (507 beyond)

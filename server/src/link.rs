@@ -24,7 +24,7 @@ fn enabled(hub: &crate::Hub, headers: &HeaderMap) -> Res<Arc<crate::apps::App>> 
     }
 }
 
-/// `POST /v1/link`: a new link id, open `LINK_MS`. Limited per address as a registration is.
+/// `POST /v1/link`: a new link id, open `LINK_MS`. It counts as `COSTLY` of the address's requests.
 pub(crate) async fn post_link(
     axum::extract::State(hub): Hubs,
     axum::extract::ConnectInfo(peer): Peer,
@@ -76,12 +76,10 @@ pub(crate) async fn put_link(
 /// opened just now is found after a read barrier.
 pub(crate) async fn get_link_key(
     axum::extract::State(hub): Hubs,
-    axum::extract::ConnectInfo(peer): Peer,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Res<Vec<u8>> {
     let app = enabled(&hub, &headers)?;
-    hub.limit_anonymous(peer, &headers)?;
     let id: [u8; 16] = path_id(&id)?;
     let key = async || {
         let (app, now) = (app.clone(), hub.clock_ms());
@@ -101,13 +99,11 @@ pub(crate) async fn get_link_key(
 /// `GET /v1/link/{id}?wait=S`: the bundle, taken once (the link ends with it); `204` none within the wait.
 pub(crate) async fn get_link(
     axum::extract::State(hub): Hubs,
-    axum::extract::ConnectInfo(peer): Peer,
     Path(id): Path<String>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Res<Response> {
     let app = enabled(&hub, &headers)?;
-    hub.limit_anonymous(peer, &headers)?;
     let id: [u8; 16] = path_id(&id)?;
     let wait_s = query::<u64>(&uri, "wait").unwrap_or(0).min(limits::MAX_WAIT_S);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_s);

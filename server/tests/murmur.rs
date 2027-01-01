@@ -5223,11 +5223,11 @@ async fn a_yo_keeps_its_home_copy_while_a_node_of_a_release_before_is_in_the_mes
     .await;
 }
 
-/// New accounts per address count mesh-wide (`account_ip_day`): with 2 a day, two at two hubs leave none at a third,
+/// New accounts per address count mesh-wide (`account_ip_day`): with 30 a day, 30 at two hubs leave none at a third,
 /// whose own count in memory is still 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_accounts_per_address_count_across_the_mesh() {
-    let cluster = MurmCluster::start_limited(false, false, false, None, false, Some(2)).await;
+    let cluster = MurmCluster::start_limited(false, false, false, None, false, Some(30)).await;
     let register = async |i: usize, n: u8| {
         let (account, auth) = (KeyPair::generate(&mut rand::rng()), KeyPair::generate(&mut rand::rng()));
         let device_key = public(&KeyPair::generate(&mut rand::rng()));
@@ -5235,17 +5235,18 @@ async fn new_accounts_per_address_count_across_the_mesh() {
         let url = format!("{}{}", cluster.urls[i], api::REGISTER);
         reqwest::Client::new().post(url).body(body).inside().await.unwrap().status().as_u16()
     };
-    assert_eq!(register(0, 1).await, 200);
-    assert_eq!(register(1, 2).await, 200);
-    wait_for("both counted on hub-2", Duration::from_secs(10), || {
+    for n in 1..=30 {
+        assert_eq!(register(usize::from(n % 2), n).await, 200, "account {n}");
+    }
+    wait_for("all counted on hub-2", Duration::from_secs(10), || {
         cluster
             .db(2, "app")
             .query_row("SELECT coalesce(sum(n), 0) FROM account_ip_day", [], |r| r.get::<_, i64>(0))
             .unwrap()
-            == 2
+            == 30
     })
     .await;
-    assert_eq!(register(2, 3).await, 429, "the address's third account today, at a hub it never used");
+    assert_eq!(register(2, 31).await, 429, "the address's 31st account today, at a hub it never used");
 }
 
 /// Every hub stopped at once (SIGTERM on each, as `systemctl stop` on every node): the other voters no longer answer

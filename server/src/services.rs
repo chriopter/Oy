@@ -1739,8 +1739,8 @@ pub struct HookAnswer {
     pub headers: BTreeMap<String, String>,
 }
 
-/// Web calls to services from one address (IPv6 by /64), per minute, at one node: more are `429`.
-pub const HOOKS_PER_IP_MINUTE: u32 = 120;
+/// What a web call to a service counts as, of its address's requests (spec 4.1 Limits): 120 a minute by default.
+const HOOK_COST: u32 = 25;
 
 /// The headers an instance may set on its answer to a web call, besides `content_type` and `location`.
 const HOOK_HEADERS: [&str; 5] = [
@@ -3812,7 +3812,7 @@ fn pin_says(pin: &Pin, checkout: Option<&Path>, asked: fn(&Path) -> bool) -> boo
 }
 
 /// The hub's route for web calls to a service (`/v1/svc/{name}/hook/{*rest}`): `404` for a service that is not here
-/// or declares no address from outside, `429` past `HOOKS_PER_IP_MINUTE` from one address.
+/// or declares no address from outside, `429` past its address's limit.
 pub(crate) async fn hook_route(
     State(hub): State<Arc<Hub>>,
     UrlPath((name, _rest)): UrlPath<(String, String)>,
@@ -3824,8 +3824,7 @@ pub(crate) async fn hook_route(
 ) -> Response {
     // The limit first, whatever the name: a `429` tells nothing of which services there are.
     let peer = peer.map_or(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), |p| (p.0).0);
-    let key = format!("svc-hook:{}", hub.ip(peer, &headers));
-    if !hub.limiter.allow(key, HOOKS_PER_IP_MINUTE, Duration::from_secs(60)) {
+    if hub.limit_cost(peer, &headers, HOOK_COST, false).is_err() {
         return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")], "").into_response();
     }
     let Some(services) = hub.services.get().filter(|_| name_ok(&name)) else {
@@ -3925,23 +3924,18 @@ fn logo<'a>(list: &'a oy_svc_host::list::List, file: &str) -> Option<&'a Vec<u8>
 }
 
 /// `GET /v1/services`: `/services` of the API host for the apps (spec 4.5), so inside OHTTP only.
-pub(crate) async fn get_catalog(
-    State(hub): crate::request::Hubs,
-    axum::extract::ConnectInfo(peer): crate::request::Peer,
-    headers: HeaderMap,
-) -> crate::error::Res<String> {
-    hub.limit_anonymous(peer, &headers)?;
+pub(crate) async fn get_catalog(State(hub): crate::request::Hubs, headers: HeaderMap) -> crate::error::Res<String> {
+    hub.request_app(&headers)?;
     Ok(catalog(&listed(&hub)))
 }
 
 /// `GET /v1/services/FOLDER.png`: a logo, `404` for none or one larger than an app gets.
 pub(crate) async fn get_logo(
     State(hub): crate::request::Hubs,
-    axum::extract::ConnectInfo(peer): crate::request::Peer,
     UrlPath(file): UrlPath<String>,
     headers: HeaderMap,
 ) -> crate::error::Res<Vec<u8>> {
-    hub.limit_anonymous(peer, &headers)?;
+    hub.request_app(&headers)?;
     let list = listed(&hub);
     let png = logo(&list, &file).filter(|png| png.len() <= oyip::net::limits::MAX_SERVICE_LOGO);
     png.cloned().ok_or_else(|| crate::error::refuse(StatusCode::NOT_FOUND))

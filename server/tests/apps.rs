@@ -414,16 +414,20 @@ async fn t06_blobs_go_by_their_apps_retention() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t07_limits_by_address_are_each_apps() {
-    let mut alpha = alpha();
-    alpha.limits.anonymous_per_ip_minute = 2;
-    let hub = serve(vec![alpha, beta()], |_| {}).await;
-    for _ in 0..2 {
-        assert_eq!(get(&hub.url, &api::username_path("Free"), &named("alpha")).await, 204);
+async fn t07_an_address_has_one_limit_for_all_apps() {
+    let (mut alpha, mut beta) = (alpha(), beta());
+    alpha.limits.requests_per_ip_minute = 2;
+    beta.limits.requests_per_ip_minute = 4;
+    let hub = serve(vec![alpha, beta], |_| {}).await;
+    for app in ["alpha", "alpha", "alpha", "beta"] {
+        assert_eq!(
+            get(&hub.url, &api::username_path("Free"), &named(app)).await,
+            204,
+            "the largest of theirs, once each"
+        );
     }
-    assert_eq!(get(&hub.url, &api::username_path("Free"), &named("alpha")).await, 429, "alpha's spent");
-    for _ in 0..5 {
-        assert_eq!(get(&hub.url, &api::username_path("Free"), &named("beta")).await, 204, "beta's untouched");
+    for app in ["alpha", "beta"] {
+        assert_eq!(get(&hub.url, &api::username_path("Free"), &named(app)).await, 429, "{app}: before it is unwrapped");
     }
 }
 
@@ -582,12 +586,11 @@ async fn t14_reload_adds_changes_refuses_a_removal_and_disables() {
     let path = api::username_path("Free");
     assert_eq!(get(&hub.url, &path, &named("gamma")).await, 404, "no such app yet");
     let mut alpha_now = alpha.clone();
-    alpha_now.limits.anonymous_per_ip_minute = 1;
+    alpha_now.min_app = vec![("ios".into(), 1_000_000_000_000)];
     let digest = hub.hub.set_apps(vec![alpha_now.clone(), beta.clone(), gamma.clone()]).unwrap();
     assert_eq!(hub.hub.apps().digest(), digest);
     assert!(Phone::new(&hub.url, "gamma", "Gus").await.user != [0; 16], "gamma registers at once");
-    assert_eq!(get(&hub.url, &path, &named("alpha")).await, 204);
-    assert_eq!(get(&hub.url, &path, &named("alpha")).await, 429, "alpha's new limit holds");
+    assert_eq!(get(&hub.url, &path, &named("alpha")).await, 426, "alpha's new minimum holds");
     // An app with accounts is never removed; disabled, it answers 410 and keeps its data.
     let _b = Phone::new(&hub.url, "beta", "Ben").await;
     let refused = hub.hub.set_apps(vec![alpha_now.clone(), gamma.clone()]).unwrap_err();
@@ -852,7 +855,7 @@ async fn t24_a_reload_never_changes_the_root_an_apps_key_id_or_zk_params() {
     // A server key renewed under the same key id, and limits changed: a reload as any.
     let mut renewed = alpha.clone();
     renewed.server_certificate = server_file(&root, key_id(&alpha)).unwrap();
-    renewed.limits.anonymous_per_ip_minute = 9;
+    renewed.limits.requests_per_ip_minute = 9;
     assert_ne!(hub.hub.set_apps(vec![renewed, beta]).unwrap(), served);
 }
 
@@ -1041,7 +1044,7 @@ fn files(dir: &std::path::Path) -> (usize, Vec<u64>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t31_an_upload_goes_again_beside_one_that_hangs_and_counts_once() {
     let mut alpha = alpha();
-    alpha.limits.blobs_per_user_day = 2;
+    alpha.limits.storage_per_user = 1 << 20; // two files a day
     let hub = serve(vec![alpha], |_| {}).await;
     let a = Phone::new(&hub.url, "alpha", "Ann").await;
     let payload = vec![9u8; 200_000];
@@ -1058,7 +1061,7 @@ async fn t31_an_upload_goes_again_beside_one_that_hangs_and_counts_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t32_a_third_upload_ends_the_one_silent_longest() {
     let mut alpha = alpha();
-    alpha.limits.blobs_per_user_day = 2;
+    alpha.limits.storage_per_user = 1 << 20; // two files a day
     let mut dir = std::path::PathBuf::new();
     let hub = serve(vec![alpha], |config| dir = config.blobs.dir.clone()).await;
     let a = Phone::new(&hub.url, "alpha", "Ann").await;

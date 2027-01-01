@@ -17,7 +17,7 @@ use oyip::DeviceId;
 pub(crate) type Challenge = [u8; api::ATTEST_CHALLENGE_LEN];
 
 /// The most unsigned challenges open at once in the mesh (counted at the issuing node's copy): a flood of them from
-/// many addresses fills this, not the leader's log. Each address is limited too (`Hub::limit_anonymous`).
+/// many addresses fills this, not the leader's log. Each address is limited too (`Hub::limit_request`).
 pub(crate) const MOST_OPEN: u64 = 8192;
 
 /// How long past its expiry a challenge may stay before the leader clears it: one write a minute at most, however

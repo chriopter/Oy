@@ -1,6 +1,6 @@
 //! The hub's configuration: everything main.rs reads from the environment, and what tests set directly.
 
-use crate::db::{BlobQuota, Reserved};
+use crate::db::Reserved;
 use oyip::seal::control::GROUP_SIZE;
 use std::path::PathBuf;
 
@@ -8,105 +8,64 @@ use std::path::PathBuf;
 /// requests that name none (a `Yo-App` of `PLATFORM/BUILD`).
 pub const DEFAULT_APP: &str = "yo";
 
-/// Limits (spec 4.1): five rates, each a token bucket of this many per window, refilled evenly; the rest are
-/// format limits and quotas. A rate's `u32::MAX` is no limit.
+/// Limits (spec 4.1): sign-ups, requests and messages to strangers, each a token bucket of this many per window,
+/// refilled evenly; the rest are sizes. An operator sets those of `LimitsSection`. The type's `MAX` is no limit.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// Expensive requests by address: registrations (first come, first served, spec 4.2) and failed backup fetches
-    /// (unknown records or invalid door signatures, spec 2.4), together, an hour.
-    pub expensive_per_ip_hour: u32,
+    /// New accounts by address a day, at every node together. Attempts, and failed fetches of a backup or by a door,
+    /// count as `COSTLY` of the address's requests.
     pub accounts_per_ip_per_day: u32,
-    /// Every unsigned request by address, a minute: username checks, sealed deliveries, help, blob fetches,
-    /// anonymous group requests.
-    pub anonymous_per_ip_minute: u32,
+    /// Per app and address. Keep any stricter cap from an older configuration.
+    pub expensive_per_ip_hour: u32,
+    /// Requests by address, a minute, each counted once, where it arrives (`Hub::limit_request`): one bucket for all
+    /// apps, as large as the largest any of them names.
+    pub requests_per_ip_minute: u32,
     /// Signed requests of one device, all routes, a minute.
-    pub signed_per_device_minute: u32,
-    /// Lookups that hand out prekeys (starting sessions), by device a day.
-    pub lookup_per_device_day: u32,
+    pub requests_per_device_minute: u32,
     /// Envelopes a device holds before deliveries to its user are refused, in all nodes of a mesh together (three
     /// times the 5000 each node of three allowed by itself: no device gets less); no rate a stranger could spend.
     pub max_pending_per_device: u32,
-    /// Envelope bytes sealed deliveries bring one recipient, from everyone, as Signal's inbound message bytes: a
-    /// bucket of `recipient_bytes_burst`, `recipient_bytes_per_hour` back an hour (spec 4.1); beyond, `429` with
-    /// `Retry-After` for that recipient only. It bounds the inflow, never what waits nor fetching: a phone off for a
+    /// Envelope bytes sealed deliveries bring one recipient, from everyone, as Signal's inbound message bytes: so many
+    /// at once, as many back an hour (spec 4.1); beyond, `429` with `Retry-After` for that recipient only. It bounds the inflow, never what waits nor fetching: a phone off for a
     /// week still gets everything. Blobs count by their own upload limits.
-    pub recipient_bytes_burst: u64,
     pub recipient_bytes_per_hour: u64,
-    /// One push per device at most every this many ms (spec 4.2): what comes meanwhile goes in one push at the end
-    /// of the window; a quiet device's first push goes at once. A contact's delivery (sealed) and a request's (signed,
-    /// 3.3) each have their own window.
-    pub push_window_contact_ms: u64,
-    pub push_window_request_ms: u64,
-    /// A device with more than this many envelopes waiting (unfetched) gets at most one push per
-    /// `push_backlog_interval_s` until its backlog is down again (spec 4.2): it is offline or flooded.
-    pub push_backlog: u32,
-    pub push_backlog_interval_s: u64,
+    /// Pushes are paced (spec 4.2, `Hub::push_window`); off: each at once.
+    pub paced_pushes: bool,
     /// Deliveries are refused (`507`) while the database's disk has less than this free.
     pub db_min_free_bytes: u64,
-    /// Requests one sender sends one recipient at once, one more an hour (spec 4.1).
-    pub requests_per_pair: u64,
-    /// Recipients new to one sender's requests at once, one more an hour (spec 4.1).
-    pub request_recipients_per_sender: u64,
-    /// Requests one recipient takes from everyone at once, as many again a day (spec 4.1).
-    pub requests_per_recipient: u64,
-    /// The hour those refill by, ms: an hour; a load test that runs days of use in minutes makes it shorter.
-    pub request_hour_ms: u64,
+    /// Messages to strangers (requests, spec 3.3), one number for all of it (`limiter::Requests`): so many new people a
+    /// sender writes to a day, half as many to one of them, fifty times as many to one person from everyone.
+    pub new_contacts_per_day: u64,
     pub envelope_ttl_days: u64,
     /// A blob not fetched by all its devices is deleted after this long (spec 4.3).
     pub blob_ttl_days: u64,
-    /// Photos and videos one user may upload per day (UTC), and their bytes.
-    pub blobs_per_user_day: u32,
-    pub blob_bytes_per_user_day: u64,
-    /// Bytes of one user's blobs waiting for their fetches, at any time.
-    pub blob_bytes_stored_per_user: u64,
+    /// Bytes of one user's photos and videos waiting for their fetches, at any time; what they upload a day (UTC)
+    /// follows from it (`BlobQuota::of`).
+    pub storage_per_user: u64,
     /// Requests with a body read and handled at once from one address (`admit`, of `READING_AT_ONCE`): beyond,
     /// `503` for that address only. The server's own services pass.
     pub reading_per_ip: u32,
-    /// Wrapped requests (`/v1/ohttp`) by address, a minute, counted before unwrapping (spec 4.1); inside, every
-    /// request meets its own limits as well.
-    pub ohttp_per_ip_minute: u32,
 }
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
-impl Limits {
-    pub fn blob_quota(&self) -> BlobQuota {
-        BlobQuota {
-            per_day: self.blobs_per_user_day,
-            bytes_per_day: self.blob_bytes_per_user_day,
-            stored: self.blob_bytes_stored_per_user,
-        }
-    }
-}
-
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            expensive_per_ip_hour: 1200,
             accounts_per_ip_per_day: 10,
-            anonymous_per_ip_minute: 3000,
-            signed_per_device_minute: 1200,
-            lookup_per_device_day: 5000,
+            expensive_per_ip_hour: 1200,
+            requests_per_ip_minute: 3000,
+            requests_per_device_minute: 1200,
             max_pending_per_device: 15_000,
-            recipient_bytes_burst: 50 * MIB,
             recipient_bytes_per_hour: 50 * MIB,
-            push_window_contact_ms: 1000,
-            push_window_request_ms: 10_000,
-            push_backlog: 50,
-            push_backlog_interval_s: 600,
+            paced_pushes: true,
             db_min_free_bytes: GIB,
-            requests_per_pair: 10,
-            request_recipients_per_sender: oyip::net::limits::NEW_RECIPIENTS as u64,
-            requests_per_recipient: 1000,
-            request_hour_ms: 3_600_000,
+            new_contacts_per_day: oyip::net::limits::NEW_RECIPIENTS as u64,
             envelope_ttl_days: 30,
             blob_ttl_days: 30,
-            blobs_per_user_day: 2000,
-            blob_bytes_per_user_day: 2 * GIB,
-            blob_bytes_stored_per_user: GIB,
+            storage_per_user: GIB,
             reading_per_ip: 64,
-            ohttp_per_ip_minute: 3000,
         }
     }
 }
@@ -115,22 +74,16 @@ impl Limits {
     /// No rate limit worth the name: for load tests from one address.
     pub fn unlimited() -> Self {
         Limits {
-            expensive_per_ip_hour: u32::MAX,
             accounts_per_ip_per_day: u32::MAX,
-            anonymous_per_ip_minute: u32::MAX,
-            signed_per_device_minute: u32::MAX,
-            lookup_per_device_day: u32::MAX,
-            recipient_bytes_burst: u64::MAX,
+            expensive_per_ip_hour: u32::MAX,
+            requests_per_ip_minute: u32::MAX,
+            requests_per_device_minute: u32::MAX,
+            recipient_bytes_per_hour: u64::MAX,
             // Every push at once: tests count them one by one (pacing has its own tests).
-            push_window_contact_ms: 0,
-            push_window_request_ms: 0,
-            push_backlog: u32::MAX,
+            paced_pushes: false,
             db_min_free_bytes: 0,
-            requests_per_pair: u64::MAX,
-            request_recipients_per_sender: u64::MAX,
-            requests_per_recipient: u64::MAX,
+            new_contacts_per_day: u64::MAX,
             reading_per_ip: u32::MAX,
-            ohttp_per_ip_minute: u32::MAX,
             ..Limits::default()
         }
     }
@@ -228,7 +181,8 @@ pub struct HubConfigFile {
     /// How many seconds envelopes that were fetched are collected before they leave the database file together
     /// (`HubConfigFile::collect_deletes`): 0 through 60, `COLLECT_DELETES_S` without it. 0: each at once.
     pub collect_deletes_s: Option<u64>,
-    pub limits: OperatorLimits,
+    #[serde(deserialize_with = "server_limits")]
+    pub limits: LimitsSection,
     pub attestation: AttestationSection,
     pub mail: Switch,
     pub push: PushSection,
@@ -354,7 +308,7 @@ pub struct AppSection {
     /// taken; what waits is still handed out.
     pub group_send: Option<std::collections::BTreeMap<String, u64>>,
     pub names: NamesSection,
-    pub limits: AppLimits,
+    pub limits: LimitsSection,
     pub totals: TotalsSection,
     pub retention: RetentionSection,
     pub push: PushSection,
@@ -393,46 +347,82 @@ pub struct RetentionSection {
     pub blob_days: Option<u64>,
 }
 
-macro_rules! app_limits {
-    ($($field:ident: $ty:ty),* $(,)?) => {
-        /// `[apps.NAME.limits]`: any of `Limits`' rates and quotas for this app; the rest as the server's.
-        #[derive(Debug, Clone, Default, serde::Deserialize)]
-        #[serde(default, deny_unknown_fields)]
-        pub struct AppLimits {
-            $(pub $field: Option<$ty>,)*
-            /// The most members of one of its groups (2 to the protocol's `MAX_GROUP`, default `GROUP_SIZE`):
-            /// clients follow it (`/.well-known/yo-hub`); ones from before that know 20 (spec 4.4, Kept).
-            pub group_size: Option<usize>,
-        }
-
-        impl AppLimits {
-            /// These limits over `limits`.
-            pub fn apply(&self, limits: &mut Limits) {
-                $(if let Some(value) = self.$field { limits.$field = value; })*
-            }
-        }
-    };
+/// `[limits]`, the server's and every app's defaults, and `[apps.NAME.limits]` over them. The names of before are read
+/// too; those of limits that are none any more (`GONE`) are passed over, any other is refused.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct LimitsSection {
+    pub expensive_per_ip_hour: Option<u32>,
+    pub accounts_per_ip_per_day: Option<u32>,
+    #[serde(alias = "anonymous_per_ip_minute")]
+    pub requests_per_ip_minute: Option<u32>,
+    #[serde(alias = "signed_per_device_minute")]
+    pub requests_per_device_minute: Option<u32>,
+    #[serde(alias = "request_recipients_per_sender")]
+    pub new_contacts_per_day: Option<u64>,
+    #[serde(alias = "blob_bytes_stored_per_user")]
+    pub storage_per_user: Option<u64>,
+    pub max_pending_per_device: Option<u32>,
+    /// The most members of one of an app's groups (2 to the protocol's `MAX_GROUP`, default `GROUP_SIZE`):
+    /// clients follow it (`/.well-known/yo-hub`); ones from before that know 20 (spec 4.4, Kept).
+    pub group_size: Option<usize>,
+    /// What `GONE` names: read, and nothing kept.
+    #[serde(flatten, deserialize_with = "gone")]
+    pub gone: (),
 }
 
-app_limits! {
-    expensive_per_ip_hour: u32,
-    accounts_per_ip_per_day: u32,
-    anonymous_per_ip_minute: u32,
-    signed_per_device_minute: u32,
-    lookup_per_device_day: u32,
-    max_pending_per_device: u32,
-    recipient_bytes_burst: u64,
-    recipient_bytes_per_hour: u64,
-    push_window_contact_ms: u64,
-    push_window_request_ms: u64,
-    push_backlog: u32,
-    push_backlog_interval_s: u64,
-    requests_per_pair: u64,
-    request_recipients_per_sender: u64,
-    requests_per_recipient: u64,
-    blobs_per_user_day: u32,
-    blob_bytes_per_user_day: u64,
-    blob_bytes_stored_per_user: u64,
+fn server_limits<'de, D: serde::Deserializer<'de>>(input: D) -> Result<LimitsSection, D::Error> {
+    use serde::{de::Error, Deserialize};
+    let section = LimitsSection::deserialize(input)?;
+    if section.group_size.is_some() {
+        return Err(D::Error::custom("group_size belongs in [apps.NAME.limits]"));
+    }
+    Ok(section)
+}
+
+/// Limits up to 0.10 that follow from the others now, or are fixed.
+const GONE: [&str; 11] = [
+    "lookup_per_device_day",
+    "recipient_bytes_burst",
+    "recipient_bytes_per_hour",
+    "push_window_contact_ms",
+    "push_window_request_ms",
+    "push_backlog",
+    "push_backlog_interval_s",
+    "requests_per_pair",
+    "requests_per_recipient",
+    "blobs_per_user_day",
+    "blob_bytes_per_user_day",
+];
+
+/// The keys of a `LimitsSection` that are none of its fields.
+fn gone<'de, D: serde::Deserializer<'de>>(rest: D) -> Result<(), D::Error> {
+    use serde::{de::Error, de::IgnoredAny, Deserialize};
+    let rest = std::collections::BTreeMap::<String, IgnoredAny>::deserialize(rest)?;
+    let names: Vec<&str> = rest.keys().map(String::as_str).collect();
+    if let Some(name) = names.iter().find(|name| !GONE.contains(name)) {
+        return Err(D::Error::custom(format!("unknown field `{name}`")));
+    }
+    if !names.is_empty() {
+        eprintln!("oy: limits no longer set one by one, ignored: {}", names.join(", "));
+    }
+    Ok(())
+}
+
+impl LimitsSection {
+    /// These limits over `limits`.
+    pub fn apply(&self, limits: &mut Limits) {
+        limits.accounts_per_ip_per_day = self.accounts_per_ip_per_day.unwrap_or(limits.accounts_per_ip_per_day);
+        if let Some(per) = self.expensive_per_ip_hour {
+            limits.expensive_per_ip_hour = per.min(1200);
+        }
+        limits.requests_per_ip_minute = self.requests_per_ip_minute.unwrap_or(limits.requests_per_ip_minute);
+        limits.requests_per_device_minute =
+            self.requests_per_device_minute.unwrap_or(limits.requests_per_device_minute);
+        limits.new_contacts_per_day = self.new_contacts_per_day.unwrap_or(limits.new_contacts_per_day);
+        limits.storage_per_user = self.storage_per_user.unwrap_or(limits.storage_per_user);
+        limits.max_pending_per_device = self.max_pending_per_device.unwrap_or(limits.max_pending_per_device);
+    }
 }
 
 /// What an urgent push shows, and the marker of an FCM data message: an app's own.
@@ -639,16 +629,6 @@ pub struct Switch {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OperatorLimits {
-    pub accounts_per_ip_per_day: Option<u32>,
-    pub new_contacts_per_day: Option<u32>,
-    pub storage_per_user: Option<u64>,
-    /// Envelopes one device holds at most (`Limits::max_pending_per_device`).
-    pub max_pending_per_device: Option<u32>,
-}
-
 #[derive(Debug, Clone)]
 pub struct Config {
     pub mail_enabled: bool,
@@ -670,8 +650,8 @@ pub struct Config {
     pub robot_ranges: Vec<(std::net::IpAddr, u8)>,
     /// Digital Asset Links statements served at /.well-known/assetlinks.json.
     pub asset_links: Option<Vec<serde_json::Value>>,
-    /// The server's own limits: what is counted before a request's app is known (`reading_per_ip`,
-    /// `ohttp_per_ip_minute`), the disk's floor, the requests' hour. An app's are its `AppConfig::limits`.
+    /// The server's own limits: what holds before a request's app is known (`reading_per_ip`), the disk's
+    /// floor. An app's are its `AppConfig::limits`.
     pub limits: Limits,
     pub blobs: BlobConfig,
     /// The apps this network serves (at least one; `yo` as before apps when the file names none).
@@ -886,6 +866,39 @@ pub fn parse_reserved(text: &str) -> Vec<Reserved> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file of before loads: its names for what is still set, those of limits that went passed over; a wrong one not.
+    #[test]
+    fn limits_load_by_their_names_of_before() {
+        let read = |keys: &str| toml::from_str::<LimitsSection>(keys);
+        assert!(toml::from_str::<HubConfigFile>("[limits]\ngroup_size = 50").is_err());
+        let file: HubConfigFile =
+            toml::from_str("[limits]\naccounts_per_ip_per_day = 30\n[apps.yo.limits]\nexpensive_per_ip_hour = 7")
+                .unwrap();
+        let mut limits = Limits::default();
+        file.limits.apply(&mut limits);
+        file.apps["yo"].limits.apply(&mut limits);
+        assert_eq!((limits.accounts_per_ip_per_day, limits.expensive_per_ip_hour), (30, 7));
+        let old = "accounts_per_ip_per_day = 30\nanonymous_per_ip_minute = 1\nsigned_per_device_minute = 2\n\
+                   request_recipients_per_sender = 3\nblob_bytes_stored_per_user = 4\nmax_pending_per_device = 5\n\
+                   group_size = 50\n";
+        let new = "accounts_per_ip_per_day = 30\nrequests_per_ip_minute = 1\nrequests_per_device_minute = 2\n\
+                   new_contacts_per_day = 3\nstorage_per_user = 4\nmax_pending_per_device = 5\ngroup_size = 50\n";
+        let gone: String = GONE.iter().map(|name| format!("{name} = 9\n")).collect();
+        for file in [old.to_owned(), new.to_owned(), format!("{old}{gone}")] {
+            let section = read(&file).unwrap();
+            let mut l = Limits::default();
+            section.apply(&mut l);
+            assert_eq!((l.accounts_per_ip_per_day, section.group_size), (30, Some(50)));
+            assert_eq!((l.requests_per_ip_minute, l.requests_per_device_minute), (1, 2));
+            assert_eq!((l.new_contacts_per_day, l.storage_per_user, l.max_pending_per_device), (3, 4, 5));
+        }
+        let mut kept = Limits::default();
+        read("").unwrap().apply(&mut kept);
+        assert_eq!((kept.requests_per_ip_minute, kept.new_contacts_per_day), (3000, 20), "none set: the defaults");
+        assert!(read("anonymous_per_ip = 1").unwrap_err().to_string().contains("unknown field `anonymous_per_ip`"));
+        assert!(read("requests_per_ip_minute = 1\nanonymous_per_ip_minute = 1").is_err(), "one limit, twice");
+    }
 
     #[test]
     fn apps_are_platform_and_build() {

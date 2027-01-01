@@ -264,6 +264,16 @@ pub(crate) const READ_POINT_EVERY: Duration = Duration::from_secs(1);
 /// How long a `split=1` fetch's part is remembered for the `split=2` that follows it at once.
 const HANDED_FOR: Duration = Duration::from_secs(60);
 
+/// One push per device at most every so long (spec 4.2): what comes meanwhile goes in one push at the end of the
+/// window; a quiet device's first push goes at once. A contact's delivery (sealed) and a request's (signed, 3.3) each
+/// have their own window.
+const PUSH_WINDOW_CONTACT: Duration = Duration::from_secs(1);
+const PUSH_WINDOW_REQUEST: Duration = Duration::from_secs(10);
+/// A device with more than this many envelopes waiting (unfetched) is offline or flooded: at most one push in this long
+/// until its backlog is down again.
+const PUSH_BACKLOG: u32 = 50;
+const PUSH_WINDOW_BACKLOG: Duration = Duration::from_secs(600);
+
 /// The most deliveries a writer takes at once.
 const BATCH: usize = 512;
 
@@ -295,17 +305,17 @@ impl Words {
 
     /// Takes one, or the ms until there is one.
     fn take(&self, limiter: &crate::Limiter) -> Result<(), u64> {
-        let day = 24 * crate::request::HOUR;
-        limiter.take_shaped(self.key(), 1, EARLIER_A_DAY, EARLIER_A_DAY, day)?;
+        let day = crate::request::DAY;
+        limiter.take(self.key(), 1, EARLIER_A_DAY, day)?;
         limiter
-            .take_shaped(self.all.clone(), 1, EARLIER_OF_ALL_A_DAY, EARLIER_OF_ALL_A_DAY, day)
+            .take(self.all.clone(), 1, EARLIER_OF_ALL_A_DAY, day)
             .inspect_err(|_| limiter.give_back(&self.key(), EARLIER_A_DAY))
     }
 
     /// It was not taken: not counted, so many times a day. The answer names the devices, so more than that count.
     fn give_back(&self, limiter: &crate::Limiter) {
         let back = format!("{}:back", self.key());
-        if limiter.take_shaped(back, 1, EARLIER_BACK_A_DAY, EARLIER_BACK_A_DAY, 24 * crate::request::HOUR).is_ok() {
+        if limiter.take(back, 1, EARLIER_BACK_A_DAY, crate::request::DAY).is_ok() {
             limiter.give_back(&self.key(), EARLIER_A_DAY);
             limiter.give_back(&self.all, EARLIER_OF_ALL_A_DAY);
         }
@@ -675,7 +685,7 @@ impl Hub {
     /// The push for a stored Yo, paced and counted.
     fn push_stored(self: &Arc<Self>, wake: db::Wake, urgent: bool, request: bool, runtime: &tokio::runtime::Handle) {
         let window = self.push_window(&wake.app, request, wake.waiting);
-        let backlog = self.apps().get(&wake.app).is_some_and(|app| wake.waiting > app.config.limits.push_backlog);
+        let backlog = wake.waiting > PUSH_BACKLOG;
         if self.push_paced(wake, urgent, window, runtime) {
             self.count(if backlog { crate::Event::PushPaced } else { crate::Event::PushFolded }, 1);
         }
@@ -775,17 +785,14 @@ impl Hub {
         }
     }
 
-    /// The window between a device's pushes, by its app's limits: a contact's or a request's; past `push_backlog`
-    /// waiting envelopes the device is evidently offline or flooded, and it gets one push per
-    /// `push_backlog_interval_s` instead.
+    /// The window between a device's pushes (spec 4.2); none for an app that does not pace them.
     pub(crate) fn push_window(&self, app: &str, request: bool, waiting: u32) -> Duration {
-        let apps = self.apps();
-        let Some(app) = apps.get(app) else { return Duration::ZERO };
-        let limits = &app.config.limits;
-        if waiting > limits.push_backlog {
-            return Duration::from_secs(limits.push_backlog_interval_s);
+        match self.apps().get(app).is_some_and(|app| app.config.limits.paced_pushes) {
+            false => Duration::ZERO,
+            true if waiting > PUSH_BACKLOG => PUSH_WINDOW_BACKLOG,
+            true if request => PUSH_WINDOW_REQUEST,
+            true => PUSH_WINDOW_CONTACT,
         }
-        Duration::from_millis(if request { limits.push_window_request_ms } else { limits.push_window_contact_ms })
     }
 
     /// One push per device per `window` at most (spec 4.2): a quiet device's goes at once; what comes within the
@@ -861,19 +868,10 @@ impl Hub {
     /// Devices pushed longer ago than the longest window (`push_window`) with nothing held or to go again: a push to them
     /// goes at once anyway. One forgotten sooner would lose a backlog device's pacing.
     pub(crate) fn forget_pushes(&self, now: Instant) {
-        let longest = self
-            .apps()
-            .iter()
-            .map(|app| {
-                let limits = &app.config.limits;
-                Duration::from_secs(limits.push_backlog_interval_s)
-                    .max(Duration::from_millis(limits.push_window_request_ms.max(limits.push_window_contact_ms)))
-            })
-            .max()
-            .unwrap_or_default()
-            .max(Duration::from_secs(60));
         self.pushes.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, pushed| {
-            pushed.held.is_some() || pushed.again.is_some() || now.saturating_duration_since(pushed.at) < longest
+            pushed.held.is_some()
+                || pushed.again.is_some()
+                || now.saturating_duration_since(pushed.at) < PUSH_WINDOW_BACKLOG
         });
     }
 
@@ -1499,10 +1497,8 @@ impl Hub {
         if self.bot(user).is_some() {
             return Ok(());
         }
-        let limits = &app.config.limits;
-        let (size, per) = (limits.recipient_bytes_burst, limits.recipient_bytes_per_hour);
         let key = format!("inbound:{}", oyip::b64(user));
-        self.limiter.take_shaped(key, cost as u64, size, per, crate::request::HOUR)
+        self.limiter.take(key, cost as u64, app.config.limits.recipient_bytes_per_hour, crate::request::HOUR)
     }
 
     /// To the writer; full (it is behind) or gone: "later", the envelope stays with its sender. Never waits here.
@@ -1556,7 +1552,7 @@ pub(crate) async fn post_envelope(
         copies.into_iter().map(|c| (c.device, c.envelope.as_slice().to_vec())).collect();
     // Limited by its address only (4.1), and by its recipient's inbox below. An `Authorization` header is ignored.
     // The app it names is its recipient's, or there is no such recipient (`404` below).
-    let app = hub.limit_anonymous(peer, &headers)?;
+    let app = hub.request_app(&headers)?;
 
     // Whose it is (spec 3.3): a contact's (the profile key shown, or a group send token, 3.4), else a request,
     // which its sending device signs; unsigned it is `403`.

@@ -142,7 +142,7 @@ pub(crate) enum Event {
     BotMedia,
     /// A push folded into a later one by a device's window (1 s, 10 s): not sent of its own.
     PushFolded,
-    /// A push folded into a later one by the backlog pacing (a device with more than `push_backlog` waiting).
+    /// A push folded into a later one by the backlog pacing (a device with more than 50 waiting).
     PushPaced,
     /// An app's crash report (each report's `count`), per minute as the other events.
     Crash,
@@ -185,11 +185,13 @@ pub(crate) enum Event {
     /// A delivery to one account on a group send token, said to be shown: a group's message gone the way of before. An
     /// indication, no share of all.
     GroupAlone,
+    /// A request refused by its address's limit (`Hub::limit_request`): one at `/v1/ohttp` is in no other count.
+    IpLimit,
 }
 
 impl Event {
     /// The kinds as stored, in the order of the variants.
-    const KINDS: [&str; 45] = [
+    const KINDS: [&str; 46] = [
         "yo-in",
         "yo-out",
         "media-in",
@@ -235,6 +237,7 @@ impl Event {
         "expired",
         "group-expired",
         "group-alone",
+        "http-429-ip",
     ];
 
     /// The latency bucket of a Yo acknowledged `ms` after it was accepted.
@@ -453,7 +456,7 @@ impl Hub {
                 .map_err(|e| format!("database: {e}"))?;
             }
         }
-        let apps = apps::Apps::build(&config.apps, push_transport.clone(), None, config.limits.request_hour_ms)?;
+        let apps = apps::Apps::build(&config.apps, push_transport.clone(), None)?;
         db.set_linking(config.apps.iter().filter(|app| app.add_devices).map(|app| app.name.clone()));
         let blobs = blobs::Blobs::open(&config.blobs).map_err(|e| format!("{}: {e}", config.blobs.dir.display()))?;
         // What a crash left under way: fetches (given back) and blobs whose file was being moved into place.
@@ -1267,12 +1270,7 @@ impl Hub {
         _one: &std::sync::MutexGuard<'_, ()>,
     ) -> Result<String, String> {
         let before = self.apps();
-        let apps = apps::Apps::build(
-            &configs,
-            self.push_transport.clone(),
-            Some(&before),
-            self.config.limits.request_hour_ms,
-        )?;
+        let apps = apps::Apps::build(&configs, self.push_transport.clone(), Some(&before))?;
         for gone in before.names().into_iter().filter(|name| apps.get(name).is_none()) {
             if self.db.accounts_of(gone).map_err(|e| e.to_string())? > 0 {
                 return Err(format!("app {gone} has accounts: disable it (disabled = true), never remove it"));
@@ -2637,7 +2635,7 @@ mod tests {
         };
         let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
         hub.db.register("yo", b"LEO", "LEO", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
-        let (quota, blob) = (config.limits.blob_quota(), ([7; 16], 5));
+        let (quota, blob) = (db::BlobQuota::of(config.limits.storage_per_user), ([7; 16], 5));
         assert_eq!(hub.db.put_blob(&[1; 16], &blob.0, 16, 1, blob.1, &quota).unwrap(), db::BlobPut::Stored);
         let (file, incoming) = hub.blobs.incoming().unwrap();
         drop(file);
@@ -2875,12 +2873,11 @@ mod tests {
         hub.forget_pushes(std::time::Instant::now());
     }
 
-    /// Spec 4.2: a device in backlog pacing gets one push per `push_backlog_interval_s`, also when its deliveries
+    /// Spec 4.2: a device in backlog pacing gets one push in 10 minutes, also when its deliveries
     /// come more than a minute apart: the hourly-minute cleanup forgets no push whose window is still open.
     #[tokio::test]
     async fn backlog_pacing_outlives_the_minutes_cleanup() {
-        let limits = config::Limits { push_backlog: 50, push_backlog_interval_s: 600, ..config::Limits::default() };
-        let (hub, recorder) = apns_hub(limits);
+        let (hub, recorder) = apns_hub(config::Limits::default());
         let wake = || db::Wake {
             app: "yo".into(),
             asleep: None,
@@ -2908,12 +2905,11 @@ mod tests {
         assert_eq!(hub.pushes.lock().unwrap().len(), 1, "only the one with a push held is kept");
     }
 
-    /// Spec 4.2: a device with more than `push_backlog` envelopes waiting gets one push per
-    /// `push_backlog_interval_s`; its backlog is counted by the delivery that stores each envelope.
+    /// Spec 4.2: a device with more than 50 envelopes waiting gets one push in 10 minutes; its
+    /// backlog is counted by the delivery that stores each envelope.
     #[test]
     fn a_device_with_a_backlog_is_pushed_slowly() {
-        let limits = config::Limits { push_backlog: 50, push_backlog_interval_s: 600, ..config::Limits::default() };
-        let (hub, _) = apns_hub(limits);
+        let (hub, _) = apns_hub(config::Limits::default());
         assert_eq!(hub.push_window("yo", false, 50), Duration::from_millis(1000));
         assert_eq!(hub.push_window("yo", true, 50), Duration::from_millis(10_000));
         assert_eq!(hub.push_window("yo", false, 51), Duration::from_secs(600));
@@ -2935,7 +2931,7 @@ mod tests {
     }
 
     /// Spec 4.1: the envelope bytes sealed deliveries bring one inbox, from every address together (Signal's
-    /// inbound message bytes): a burst, then their rate an hour; beyond, `429` naming the recipient with
+    /// inbound message bytes): so many at once, as many back an hour; beyond, `429` naming the recipient with
     /// `Retry-After` in whole minutes (the sender's outbox keeps them). What waits is not capped; fetching is never
     /// limited; a bot account's inbox is not limited.
     #[tokio::test]
@@ -2944,8 +2940,7 @@ mod tests {
         use tower::ServiceExt;
         for bot in [false, true] {
             let limits = config::Limits {
-                recipient_bytes_burst: 3 * 1032, // an envelope and its framing (`Copies`)
-                recipient_bytes_per_hour: 60 * 1024,
+                recipient_bytes_per_hour: 3 * 1032, // an envelope and its framing (`Copies`)
                 ..config::Limits::unlimited()
             };
             let bots = if bot { vec![("YoGPT".to_owned(), [1; 16])] } else { Vec::new() };
@@ -2980,12 +2975,10 @@ mod tests {
                 continue;
             }
             assert_eq!(limited.status(), 429);
-            assert_eq!(limited.headers()["retry-after"], "60", "whole minutes: nothing of the inbox");
+            assert_eq!(limited.headers()["retry-after"], "1200", "whole minutes: nothing of the inbox");
             let body = axum::body::to_bytes(limited.into_body(), usize::MAX).await.unwrap();
-            assert_eq!(&body[..], b"recipient 60", "the client holds this recipient only");
-            // 60 KiB an hour: 1 KiB back in a minute; a small one after a moment's refill only if a token is back.
-            tokio::time::sleep(Duration::from_millis(1100)).await;
-            assert_eq!(deliver(10, 1024).await.unwrap().status(), 429, "a second gives 17 bytes back");
+            assert_eq!(&body[..], b"recipient 1200", "the client holds this recipient only");
+            assert_eq!(deliver(10, 1024).await.unwrap().status(), 429, "whoever sends");
             assert_eq!(hub.db.fetch(&[1; 16], 100).wait().unwrap().len(), 3, "all taken are kept, fetching is free");
         }
     }
@@ -3085,8 +3078,7 @@ mod tests {
         use axum::{body::Body, extract::ConnectInfo, http::Request};
         use oyip::seal::envelope::{EARLIER, SEALED};
         use tower::ServiceExt;
-        let limits = config::Limits { push_window_contact_ms: 0, ..config::Limits::unlimited() };
-        let (hub, recorder) = apns_hub(limits);
+        let (hub, recorder) = apns_hub(config::Limits::unlimited());
         let hash = leo(&hub, None);
         let (before, present) = ([1u8; 16], [3u8; 16]);
         for key in [before, present] {

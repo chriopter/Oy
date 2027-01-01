@@ -14,9 +14,9 @@ mod android;
 pub(crate) mod ios;
 
 use crate::error::{refuse, Res};
-use crate::request::{bad, Auth, Hubs, Peer, HOUR};
+use crate::request::{bad, Auth, Hubs, HOUR};
 use crate::Hub;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{header::CACHE_CONTROL, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -101,7 +101,6 @@ pub(crate) fn report(hub: &Hub, checked: &Checked, app: Option<&str>, now: u64) 
 /// `GET /attest/challenge`: signed for the signing device, unsigned (no `Yo-Device`) before `Register`.
 pub(crate) async fn challenge(
     State(hub): Hubs,
-    ConnectInfo(peer): Peer,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -117,10 +116,10 @@ pub(crate) async fn challenge(
         hub.db.issue_challenge(device.app.name(), Some(&device.device_id), hub.clock_ms()).await?
     } else {
         // Before registration: the app it names measures, or it gets none.
-        if !hub.request_app(&headers)?.config.attest {
+        let app = hub.request_app(&headers)?;
+        if !app.config.attest {
             return Ok((StatusCode::NO_CONTENT, [(CACHE_CONTROL, "no-store")]).into_response());
         }
-        let app = hub.limit_anonymous(peer, &headers)?;
         hub.db.issue_challenge(app.name(), None, hub.clock_ms()).await?
     };
     // As many open as the mesh keeps (`MOST_OPEN`): later; the app registers unattested meanwhile.
@@ -171,10 +170,9 @@ mod tests {
                 Arc::new(push::Recorder::default()),
             )
             .unwrap();
-            let peer = ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
             let uri: Uri = api::ATTEST_CHALLENGE.parse().unwrap();
             let response =
-                challenge(State(hub.clone()), peer, Method::GET, uri, HeaderMap::new(), Bytes::new()).await.unwrap();
+                challenge(State(hub.clone()), Method::GET, uri, HeaderMap::new(), Bytes::new()).await.unwrap();
             let status = response.status();
             let challenge = axum::body::to_bytes(response.into_body(), 128).await.unwrap();
             let body = if enabled {
@@ -238,7 +236,7 @@ mod tests {
                 .header(request::HEADER_TIME, time.to_string())
                 .header(request::HEADER_SIGNATURE, b64(&sig))
                 .header("Yo-App", "ios/2")
-                .extension(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 1))))
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 1))))
                 .body(Body::from(body))
                 .unwrap();
             hub.inside().oneshot(req)

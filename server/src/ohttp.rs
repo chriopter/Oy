@@ -311,6 +311,14 @@ pub(crate) async fn refuse_direct(
     if !stays_direct(request.uri().path()) && request.extensions().get::<Inside>().is_none() {
         return crate::request::refused_before(&hub, request, outer(StatusCode::UPGRADE_REQUIRED)).await;
     }
+    // Direct help arrives here; what comes inside was counted at `/v1/ohttp`, a web call to a service is at its route.
+    if request.uri().path().starts_with("/v1/help/") && request.extensions().get::<Inside>().is_none() {
+        if let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() {
+            if let Err(refusal) = hub.limit_request(*peer, request.headers()) {
+                return refusal.into_response();
+            }
+        }
+    }
     next.run(request).await
 }
 
@@ -354,7 +362,7 @@ pub(crate) async fn post(
     phone: Option<crate::answer_time::Phone>,
 ) -> Response {
     let arrived = Arrived(std::time::Instant::now());
-    if let Err(refusal) = hub.limit_ohttp(peer, &headers) {
+    if let Err(refusal) = hub.limit_request(peer, &headers) {
         return refusal.into_response();
     }
     let Some(gateway) = hub.ohttp.as_ref() else { return outer(StatusCode::NOT_FOUND) };
@@ -951,7 +959,7 @@ mod tests {
             std::fs::write(folder.join("logo.png"), logo).unwrap();
         }
         let mut config = Config::for_tests();
-        config.yo_mut().limits.anonymous_per_ip_minute = 6;
+        config.yo_mut().limits.requests_per_ip_minute = 6;
         let hub = hub(config);
         let ask = async |path: &str| {
             let (wrapped, opener) = wrap_pq("GET", path, &[], std::time::SystemTime::now());
@@ -965,11 +973,77 @@ mod tests {
         assert_eq!(ask("/v1/services/big.png").await.0, 404, "too large for an app");
         assert_eq!(ask("/v1/services/none.png").await.0, 404);
         assert_eq!(ask("/v1/services/ping").await.0, 404);
-        assert_eq!(ask("/v1/services").await.0, 429, "the seventh from one address");
+        let (seventh, _) = wrap_pq("GET", "/v1/services", &[], std::time::SystemTime::now());
+        assert_eq!(post(&hub, seventh, [192, 0, 2, 1]).await.status(), 429, "the seventh from one address");
         for path in ["/v1/services", "/v1/services/ping.png"] {
             let mut direct = Request::get(path).body(Body::empty()).unwrap();
             direct.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 2], 1))));
             assert_eq!(hub.router().oneshot(direct).await.unwrap().status(), StatusCode::UPGRADE_REQUIRED, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn costly_routes_keep_the_hourly_caps_on_a_shared_address() {
+        let mut config = Config::for_tests();
+        config.yo_mut().limits = crate::config::Limits::default();
+        let hub = hub(config);
+        let peer = |n| SocketAddr::new(format!("2001:db8:{n}::1").parse().unwrap(), 1);
+        let headers = HeaderMap::new();
+        let app = hub.request_app(&headers).unwrap();
+        let device = crate::request::Signed { device_id: [4; 16], user_id: [5; 16], app };
+        for kind in ["attest", "vault-report"] {
+            for _ in 0..20 {
+                assert!(hub.limit_signed(&device, kind, &device.device_id, 20, crate::request::HOUR).is_ok());
+            }
+            assert!(hub.limit_signed(&device, kind, &device.device_id, 20, crate::request::HOUR).is_err());
+        }
+        // Twenty people sign up at once; a group message still fits on the same Wi-Fi.
+        for _ in 0..20 {
+            assert!(hub.limit_request(peer(1), &headers).is_ok());
+            assert!(hub.limit_expensive(peer(1), &headers).is_ok());
+        }
+        assert!(hub.limit_request(peer(1), &headers).is_ok());
+        assert!(hub.limit_anonymous_n(peer(1), &headers, 99).is_ok());
+        let same_wifi = "[2001:db8:1::abcd]:2".parse().unwrap();
+        for _ in 0..23 {
+            assert!(hub.limit_request(same_wifi, &headers).is_ok());
+            assert!(hub.limit_anonymous_n(same_wifi, &headers, 99).is_ok());
+        }
+        assert!(hub.limit_request(peer(1), &headers).is_ok());
+        assert!(hub.limit_anonymous_n(peer(1), &headers, 99).is_err());
+        assert!(hub.limit_request(peer(1), &headers).is_ok(), "a single send still fits");
+        assert!(hub.limit_expensive(peer(2), &headers).is_ok());
+        let mut config = Config::for_tests();
+        config.yo_mut().limits.expensive_per_ip_hour = 2;
+        let capped = Hub::new(config, Arc::new(crate::push::Recorder::default())).unwrap();
+        assert!(capped.limit_expensive(peer(1), &headers).is_ok());
+        assert!(capped.limit_expensive(same_wifi, &headers).is_ok());
+        assert!(capped.limit_expensive(peer(1), &headers).is_err());
+        assert!(capped.limit_expensive(peer(2), &headers).is_ok());
+    }
+
+    /// What costs more counts as more, of the one bucket of its address: after a failed fetch of a backup, a failed one
+    /// by a door or a registration that is none, the next is refused before it is unwrapped. Another address is not held.
+    #[tokio::test]
+    async fn failed_recoveries_and_registrations_count_as_costly() {
+        for (method, path) in [
+            ("GET", "/v1/backup/AAAAAAAAAAAAAAAAAAAAAA"),
+            ("GET", "/v1/door/AAAAAAAAAAAAAAAAAAAAAA"),
+            ("POST", api::REGISTER),
+        ] {
+            let mut config = Config::for_tests();
+            config.yo_mut().vault = true;
+            config.yo_mut().limits.requests_per_ip_minute = crate::request::COSTLY;
+            let hub = hub(config);
+            let ask = |ip: u8| {
+                let (wrapped, opener) = wrap_pq(method, path, &[], std::time::SystemTime::now());
+                let hub = &hub;
+                async move { (post(hub, wrapped, [192, 0, 2, ip]).await, opener) }
+            };
+            let (first, opener) = ask(1).await;
+            assert!([400, 404].contains(&open_pq(first, &opener).await.0), "{path}: answered as ever");
+            assert_eq!(ask(1).await.0.status(), 429, "{path}: the whole minute's was spent");
+            assert_eq!(ask(2).await.0.status(), 200, "{path}: another address");
         }
     }
 
@@ -1173,7 +1247,7 @@ mod tests {
             let mut config = Config::for_tests();
             config.trust_cloudflare = true;
             config.robot_ranges = crate::config::parse_ranges("198.51.100.0/24").unwrap();
-            config.yo_mut().limits.anonymous_per_ip_minute = per_minute;
+            config.yo_mut().limits.requests_per_ip_minute = per_minute;
             hub(config)
         };
         let report = |kind: &str, uuid: u8, details: usize| {
@@ -1234,14 +1308,16 @@ mod tests {
         );
         assert!(kept.iter().all(|g| !g.2.contains(PHONE)));
 
-        // The limit per address: the proxy's word on it, whatever is named inside.
+        // The limit per address, one inside and direct: the proxy's word on it, whatever is named inside.
         let limited = setup(2);
-        for (n, status) in [(1, 204), (2, 204), (3, 429)] {
-            let named = format!("192.0.2.{n}");
-            let headers = [install[0], install[1], ("cf-connecting-ip", named.as_str())];
-            let body = report(api::HELP_ERROR, n, 0);
-            assert_eq!(inside(&limited, PHONE, api::HELP_ERROR, &headers, &body).await, status, "report {n}");
-        }
+        let named = [install[0], install[1], ("cf-connecting-ip", "192.0.2.1")];
+        assert_eq!(inside(&limited, PHONE, api::HELP_ERROR, &named, &report(api::HELP_ERROR, 1, 0)).await, 204);
+        assert_eq!(direct(&limited, PHONE, api::HELP_ERROR, &install, &report(api::HELP_ERROR, 2, 0)).await, 204);
+        assert_eq!(direct(&limited, PHONE, api::HELP_ERROR, &install, &report(api::HELP_ERROR, 3, 0)).await, 429);
+        let (third, _) = wrap_pq_body("POST", api::HELP_ERROR, &install, &report(api::HELP_ERROR, 3, 0));
+        let refused = send_wrapped(&limited, third, &[("cf-connecting-ip", PHONE)]).await;
+        assert_eq!(refused.status(), 429, "before it is unwrapped");
+        assert_eq!(&to_bytes(refused.into_body(), 64).await.unwrap()[..], b"ip", "as the apps read it");
         assert_eq!(
             inside(&limited, "203.0.113.6", api::HELP_ERROR, &install, &report(api::HELP_ERROR, 4, 0)).await,
             204
@@ -1260,7 +1336,7 @@ mod tests {
     #[tokio::test]
     async fn outer_failures_before_unwrapping() {
         let mut config = Config::for_tests();
-        config.limits.ohttp_per_ip_minute = 2;
+        config.yo_mut().limits.requests_per_ip_minute = 2;
         let hub = hub(config);
         let (mut wrapped, _) = wrap("GET", "/v1/username/Somebody", &[], std::time::SystemTime::now());
         wrapped[0] = 9;

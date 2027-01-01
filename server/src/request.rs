@@ -23,6 +23,9 @@ pub(crate) const HOUR: Duration = Duration::from_secs(3600);
 pub(crate) const DAY: Duration = Duration::from_secs(24 * 3600);
 pub(crate) const DAY_MS: u64 = 24 * 3600 * 1000;
 
+/// What a request that costs the hub more counts as, of its address's (spec 4.1 Limits).
+pub(crate) const COSTLY: u32 = 30;
+
 /// Requests with a body read and handled at once (`admit`), each up to `MAX_BODY`: beyond, `503` before reading.
 pub const READING_AT_ONCE: usize = 512;
 
@@ -413,7 +416,7 @@ impl Hub {
             }
         }
         // Counted only once the signature holds: a stranger who knows a device id must not spend its requests.
-        let per = app.config.limits.signed_per_device_minute;
+        let per = app.config.limits.requests_per_device_minute;
         let signed = Signed { device_id, user_id: device.user_id, app };
         self.limit_signed(&signed, "signed", &device_id, per, MINUTE).map_err(|_| error::limited("device", None))?;
         // Last seen is kept to the hour (spec 1) and written once a day; the build it names, when it changes; and,
@@ -440,11 +443,6 @@ impl Hub {
         self.limiter.allow(key, per, window)
     }
 
-    /// `limit` for what takes `cost` tokens at once.
-    fn limit_n(&self, key: String, cost: u32, per: u32, window: Duration) -> bool {
-        per == u32::MAX || self.limiter.allow_n(key, cost.into(), per.into(), window)
-    }
-
     /// A signed request's limit by `kind` and an id of `signed`'s; none for the operator's bot accounts.
     pub(crate) fn limit_signed(&self, signed: &Signed, kind: &str, id: &[u8], per: u32, window: Duration) -> Res<()> {
         if self.bot(&signed.user_id).is_some() || per == u32::MAX {
@@ -457,40 +455,29 @@ impl Hub {
         }
     }
 
-    /// A limit per address and app (`app` none: the server's own, before a request's app is known), except for the
-    /// server's own services (YoGPT: one address, many users). One app's traffic never spends another's.
-    fn limit_ip(
-        &self,
-        app: Option<&str>,
-        kind: &str,
-        peer: SocketAddr,
-        headers: &HeaderMap,
-        per: u32,
-        window: Duration,
-    ) -> bool {
-        self.limit_ip_n(app, kind, peer, headers, (1, per), window)
+    /// A request by its address, once, where it arrives (spec 4.1): wrapped, before it is unwrapped (inside it counts no
+    /// more); direct help and services' web calls. `429` `ip`. Its app is not known yet: one bucket for all, as large as
+    /// the largest any app names. The server's own services pass.
+    pub(crate) fn limit_request(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<()> {
+        self.limit_cost(peer, headers, 1, false)
     }
 
-    /// `limit_ip` for what counts `cost` times, all or nothing; never more than the bucket holds, or it would pass never.
-    fn limit_ip_n(
-        &self,
-        app: Option<&str>,
-        kind: &str,
-        peer: SocketAddr,
-        headers: &HeaderMap,
-        (cost, per): (u32, u32),
-        window: Duration,
-    ) -> bool {
-        let key = format!("{}:{kind}:ip:{}", app.unwrap_or(""), self.ip(peer, headers));
-        self.own_service(peer, headers) || self.limit_n(key, cost.min(per).max(1), per, window)
+    /// Wrapped requests have spent one token before their cost is known. Reserve the rest before doing the work.
+    pub(crate) fn limit_cost(&self, peer: SocketAddr, headers: &HeaderMap, cost: u32, wrapped: bool) -> Res<()> {
+        let per = self.apps().iter().map(|app| app.config.limits.requests_per_ip_minute).max().unwrap_or(u32::MAX);
+        let cost = cost.min(per).saturating_sub(u32::from(wrapped));
+        if self.own_service(peer, headers)
+            || per == u32::MAX
+            || (per > 0
+                && (cost == 0
+                    || self.limiter.take(self.ip_key(peer, headers), cost.into(), per.into(), MINUTE).is_ok()))
+        {
+            return Ok(());
+        }
+        self.count(crate::Event::IpLimit, 1);
+        Err(error::limited("ip", None))
     }
 
-    /// An unsigned request, of every route, by address and the app it names: `429` `ip`. The app, for what follows.
-    pub(crate) fn limit_anonymous(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<Arc<crate::apps::App>> {
-        self.limit_anonymous_n(peer, headers, 1)
-    }
-
-    /// `limit_anonymous` for one that does what `cost` would (a message to so many accounts).
     pub(crate) fn limit_anonymous_n(
         &self,
         peer: SocketAddr,
@@ -498,19 +485,27 @@ impl Hub {
         cost: u32,
     ) -> Res<Arc<crate::apps::App>> {
         let app = self.request_app(headers)?;
-        let per = app.config.limits.anonymous_per_ip_minute;
-        match self.limit_ip_n(Some(app.name()), "anonymous", peer, headers, (cost, per), MINUTE) {
-            true => Ok(app),
-            false => Err(error::limited("ip", None)),
-        }
+        self.limit_cost(peer, headers, cost, true)?;
+        Ok(app)
     }
 
-    /// A wrapped request by address, before it is unwrapped (spec 4.1): `429` `ip`. Its app is inside: the server's.
-    pub(crate) fn limit_ohttp(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<()> {
-        match self.limit_ip(None, "ohttp", peer, headers, self.config.limits.ohttp_per_ip_minute, MINUTE) {
-            true => Ok(()),
-            false => Err(error::limited("ip", None)),
+    /// Registrations, new links and failed recoveries still share their hourly safety cap per app.
+    pub(crate) fn limit_expensive(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<Arc<crate::apps::App>> {
+        let app = self.limit_anonymous_n(peer, headers, COSTLY)?;
+        if !self.own_service(peer, headers)
+            && !self.limit(
+                format!("{}:expensive:ip:{}", app.name(), self.ip(peer, headers)),
+                app.config.limits.expensive_per_ip_hour,
+                HOUR,
+            )
+        {
+            return Err(refuse(StatusCode::TOO_MANY_REQUESTS));
         }
+        Ok(app)
+    }
+
+    fn ip_key(&self, peer: SocketAddr, headers: &HeaderMap) -> String {
+        format!("ip:{}", self.ip(peer, headers))
     }
 
     pub(crate) fn limit_account_creation(
@@ -519,17 +514,14 @@ impl Hub {
         peer: SocketAddr,
         headers: &HeaderMap,
     ) -> Res<()> {
-        let per = app.config.limits.accounts_per_ip_per_day;
-        if !self.limit_ip(Some(app.name()), "account", peer, headers, per, DAY) {
-            self.refused_registration(app, "ip-limit");
-            return Err(refuse(StatusCode::TOO_MANY_REQUESTS));
-        }
-        // Mesh-wide too (`account_ip_day`): an address's new accounts at every node today, by its bucket.
         if self.own_service(peer, headers) {
             return Ok(());
         }
-        let (ip, now) = (self.ip(peer, headers), crate::now_ms());
-        if self.db.accounts_from(app.name(), &ip, now)? >= u64::from(per) {
+        let (per, ip, now) = (app.config.limits.accounts_per_ip_per_day, self.ip(peer, headers), crate::now_ms());
+        // Mesh-wide too (`account_ip_day`): an address's new accounts at every node today, by its bucket.
+        if !self.limit(format!("account:{}:{ip}", app.name()), per, DAY)
+            || self.db.accounts_from(app.name(), &ip, now)? >= u64::from(per)
+        {
             self.refused_registration(app, "ip-limit");
             return Err(refuse(StatusCode::TOO_MANY_REQUESTS));
         }
@@ -544,16 +536,6 @@ impl Hub {
             eprintln!("oy: refused registration not noted: {error}");
         }
         eprintln!("oy: registration refused ({reason}) for app {}", app.name());
-    }
-
-    /// An expensive request by address and the app it names (a registration, a failed backup fetch): `429`.
-    pub(crate) fn limit_expensive(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<Arc<crate::apps::App>> {
-        let app = self.request_app(headers)?;
-        match self.limit_ip(Some(app.name()), "expensive", peer, headers, app.config.limits.expensive_per_ip_hour, HOUR)
-        {
-            true => Ok(app),
-            false => Err(refuse(StatusCode::TOO_MANY_REQUESTS)),
-        }
     }
 
     /// Behind Cloudflare every request carries `CF-Connecting-IP`: one from 127.0.0.1 without it is the server itself.

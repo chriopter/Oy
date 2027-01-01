@@ -38,12 +38,11 @@ pub struct Apps {
 
 impl Apps {
     /// The apps of `configs`, checked: names valid and once each, one trust root for all and a key id of its own for
-    /// each. `before`'s request buckets are kept for an app whose request limits did not change.
+    /// each. `before`'s request buckets are kept for an app whose `new_contacts_per_day` did not change.
     pub fn build(
         configs: &[AppConfig],
         transport: Arc<dyn push::Transport>,
         before: Option<&Apps>,
-        hour_ms: u64,
     ) -> Result<Apps, String> {
         if configs.is_empty() {
             return Err("no app: oy.toml names none in [apps.NAME]".into());
@@ -71,17 +70,12 @@ impl Apps {
                 config.push_text.clone(),
             )
             .map_err(|e| format!("app {name}: {e}"))?;
-            let limits = &config.limits;
-            let wanted =
-                (limits.requests_per_pair, limits.request_recipients_per_sender, limits.requests_per_recipient);
+            let new_contacts = config.limits.new_contacts_per_day;
             let requests = before
                 .and_then(|apps| apps.get(name))
-                .filter(|app| {
-                    let l = &app.config.limits;
-                    (l.requests_per_pair, l.request_recipients_per_sender, l.requests_per_recipient) == wanted
-                })
                 .map(|app| app.requests.clone())
-                .unwrap_or_else(|| Arc::new(Requests::new(wanted.0, wanted.1, wanted.2, hour_ms)));
+                .filter(|requests| requests.new_contacts == new_contacts)
+                .unwrap_or_else(|| Arc::new(Requests::new(new_contacts)));
             let app = App { config: config.clone(), signer, zk, pusher, requests };
             if by_name.insert(name.clone(), Arc::new(app)).is_some() {
                 return Err(format!("app {name}: named twice"));
@@ -162,7 +156,7 @@ pub(crate) fn test_app() -> Arc<App> {
 /// `test_app` with a configuration of the test's.
 #[cfg(test)]
 pub(crate) fn app_of(config: AppConfig) -> Arc<App> {
-    let apps = Apps::build(&[config], Arc::new(push::Recorder::default()), None, 3_600_000).expect("the test app");
+    let apps = Apps::build(&[config], Arc::new(push::Recorder::default()), None).expect("the test app");
     apps.default_app().expect("yo").clone()
 }
 
@@ -216,16 +210,16 @@ mod tests {
     use axum::http::StatusCode;
     use std::sync::Arc;
 
-    /// The mesh's upload trigger holds the most any app allows a user, field by field; each app's own quota is
-    /// checked before it.
+    /// The mesh's upload trigger holds the most any app allows a user; each app's own quota is checked before it.
+    /// A day's uploads follow from the one number.
     #[test]
     fn the_meshs_blob_limits_are_the_most_any_app_allows() {
         use crate::config::Limits;
-        let small = Limits { blobs_per_user_day: 5, blob_bytes_per_user_day: 900, ..Limits::default() };
-        let big = Limits { blobs_per_user_day: 50, blob_bytes_stored_per_user: 7, ..Limits::default() };
-        let most = crate::db::most_blob_quota([&small, &big].into_iter());
-        assert_eq!((most.per_day, most.bytes_per_day), (50, Limits::default().blob_bytes_per_user_day.max(900)));
-        assert_eq!(most.stored, Limits::default().blob_bytes_stored_per_user);
+        let small = Limits { storage_per_user: 5 << 20, ..Limits::default() };
+        let most = crate::db::most_blob_quota([&small, &Limits::default()].into_iter());
+        assert_eq!((most.per_day, most.bytes_per_day, most.stored), (2048, 2 << 30, 1 << 30));
+        let own = crate::db::BlobQuota::of(small.storage_per_user);
+        assert_eq!((own.per_day, own.bytes_per_day, own.stored), (10, 10 << 20, 5 << 20));
     }
 
     /// Test 15 of the two-app series, by the mesh's rows: during a rolling reload, a node that does not know an app
@@ -332,7 +326,7 @@ mod tests {
         let served = hub.apps().digest().to_owned();
         hub.db.conn().execute_batch("DROP TABLE stray.blob_limits").unwrap();
         let mut changed = alpha;
-        changed.limits.blobs_per_user_day = 1;
+        changed.limits.storage_per_user = 1;
         let refused = tokio::task::block_in_place(|| hub.set_apps(vec![yo, changed])).unwrap_err();
         assert!(refused.contains("upload limits"), "{refused}");
         assert_eq!(hub.apps().digest(), served);

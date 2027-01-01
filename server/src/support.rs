@@ -23,12 +23,9 @@ fn install(headers: &HeaderMap) -> Res<Install> {
     header(headers, api::HEADER_INSTALL).filter(|text| api::install_valid(text)).and_then(blobs::unhex).ok_or_else(bad)
 }
 
-/// The install id of a request limited by its address, as every unsigned one (spec 4.1), and its app: an install
-/// is one app's, its thread that app's operator's.
-pub(crate) fn limited(hub: &Hub, peer: Peer, headers: &HeaderMap) -> Res<(Install, std::sync::Arc<crate::apps::App>)> {
-    let install = install(headers)?;
-    let app = hub.limit_anonymous(peer.0, headers)?;
-    Ok((install, app))
+/// The install id of a request and its app: an install is one app's, its thread that app's operator's.
+pub(crate) fn sender(hub: &Hub, headers: &HeaderMap) -> Res<(Install, std::sync::Arc<crate::apps::App>)> {
+    Ok((install(headers)?, hub.request_app(headers)?))
 }
 
 /// `POST /v1/help/report`: a user reported, for the operator to review; the reporter is the install id.
@@ -40,7 +37,7 @@ pub(crate) async fn post_report(State(hub): Hubs, peer: Peer, headers: HeaderMap
     if !(api::REPORT_SPAM..=api::REPORT_OTHER).contains(&request.reason) {
         return Err(bad());
     }
-    let (install, app) = limited(&hub, peer, &headers)?;
+    let (install, app) = sender(&hub, &headers)?;
     // Whether the reported user exists, as the mesh has it now: not "no such user" for a new one, and no report kept
     // for an account deleted meanwhile (its cleanup has run). Another app's account is none.
     hub.db.fresh().await?;
@@ -60,27 +57,27 @@ pub(crate) async fn post_message(State(hub): Hubs, peer: Peer, headers: HeaderMa
     }
     let request: api::Feedback = decode(&body)?;
     let (text, app_version) = request.check().map_err(|_| bad())?;
-    let (install, app) = limited(&hub, peer, &headers)?;
+    let (install, app) = sender(&hub, &headers)?;
     hub.db.support_message(app.name(), &install, text, app_version, now_ms()).await?.done()?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /v1/help/messages`: the install's thread with the operator, empty before its first message.
-pub(crate) async fn get_messages(State(hub): Hubs, peer: Peer, headers: HeaderMap) -> Res<Vec<u8>> {
-    let (install, app) = limited(&hub, peer, &headers)?;
+pub(crate) async fn get_messages(State(hub): Hubs, headers: HeaderMap) -> Res<Vec<u8>> {
+    let (install, app) = sender(&hub, &headers)?;
     // What it or the operator wrote through another node is here too.
     hub.db.fresh().await?;
     Ok(encode(&hub.db.support_thread(app.name(), &install)?))
 }
 
 /// `POST /v1/help/read`: the operator's answers read, up to an id.
-pub(crate) async fn post_read(State(hub): Hubs, peer: Peer, headers: HeaderMap, body: Bytes) -> Res<StatusCode> {
+pub(crate) async fn post_read(State(hub): Hubs, headers: HeaderMap, body: Bytes) -> Res<StatusCode> {
     let install = install(&headers)?;
     let request: api::SupportRead = decode(&body)?;
     if request.through > i64::MAX as u64 {
         return Err(bad());
     }
-    let app = hub.limit_anonymous(peer.0, &headers)?;
+    let app = hub.request_app(&headers)?;
     hub.db.support_read(Some(app.name()), &install, true, request.through, now_ms()).await?;
     Ok(StatusCode::NO_CONTENT)
 }

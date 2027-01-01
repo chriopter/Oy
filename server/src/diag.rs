@@ -2,7 +2,7 @@ use crate::{
     error::{refuse, Res},
     now_ms,
     request::{bad, header, Hubs, Peer},
-    support::limited,
+    support::sender,
     Hub,
 };
 use axum::{
@@ -30,7 +30,7 @@ fn diagnostic(hub: &Hub, kind: &str, peer: Peer, headers: &HeaderMap, body: &[u8
     if hub.robot(peer.0, headers) {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let (install, _) = limited(hub, peer, headers)?;
+    let (install, _) = sender(hub, headers)?;
     if body.len() > MAX_DIAGNOSTIC {
         return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
     }

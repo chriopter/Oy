@@ -18,45 +18,19 @@ impl Limiter {
 
     /// Takes one token from the bucket `key`, which holds `per` and refills `per` every `window`.
     pub fn allow(&self, key: String, per: u32, window: Duration) -> bool {
-        if per == u32::MAX {
-            return true;
-        }
-        self.allow_n(key, 1, per as u64, window)
+        per == u32::MAX || self.take(key, 1, per.into(), window).is_ok()
     }
 
-    /// Takes `cost` tokens from the bucket `key` (`per` every `window`), none if it holds fewer; `u64::MAX`: no limit.
-    pub fn allow_n(&self, key: String, cost: u64, per: u64, window: Duration) -> bool {
-        if per == u64::MAX {
-            return true;
-        }
-        let now = Instant::now();
-        let capacity = per as f64;
-        let rate = capacity / window.as_secs_f64();
-        let cost = cost as f64;
-        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        let (tokens, at) = buckets.entry(key).or_insert((capacity, now));
-        *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * rate).min(capacity);
-        *at = now;
-        if *tokens >= cost {
-            *tokens -= cost;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-impl Limiter {
-    /// `cost` tokens from the bucket `key`, which holds `size` and gets `per` back every `window`; else none, and
+    /// `cost` tokens from the bucket `key`, which holds `size` and gets as many back every `window`; else none, and
     /// the ms until there are enough. `u64::MAX`: no limit.
-    pub fn take_shaped(&self, key: String, cost: u64, size: u64, per: u64, window: Duration) -> Result<(), u64> {
+    pub fn take(&self, key: String, cost: u64, size: u64, window: Duration) -> Result<(), u64> {
         if size == u64::MAX {
             return Ok(());
         }
-        let now = Instant::now();
-        let rate = per.max(1) as f64 / window.as_secs_f64();
-        let cost = (cost as f64).min(size as f64);
+        let rate = size.max(1) as f64 / window.as_secs_f64();
+        let cost = cost.min(size.max(1)) as f64;
         let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
         let (tokens, at) = buckets.entry(key).or_insert((size as f64, now));
         *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * rate).min(size as f64);
         *at = now;
@@ -68,7 +42,7 @@ impl Limiter {
         }
     }
 
-    /// One token of `take_shaped` back into the bucket `key`, which holds `size`.
+    /// One token of `take` back into the bucket `key`, which holds `size`.
     pub fn give_back(&self, key: &str, size: u64) {
         let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((tokens, _)) = buckets.get_mut(key) {
@@ -108,25 +82,25 @@ pub fn take_place(places: &Arc<Places>, key: [u8; 16], most: u32, all: Option<u3
     free.then(|| Place { places: places.clone(), key })
 }
 
-/// Requests' buckets (spec 4.1) by kind (0 pair, 1 new recipients, 2 recipient) and key: tokens, and when (ms).
+/// Requests' buckets (spec 4.1) by kind (`PAIR`, `NEW`, `RECIPIENT`) and key: tokens, and when (ms).
 type Buckets = HashMap<(u8, Vec<u8>), (f64, u64)>;
 
+const PAIR: u8 = 0;
+const NEW: u8 = 1;
+const RECIPIENT: u8 = 2;
+/// What a `429` names them (spec 4.1).
+const SCOPES: [&str; 3] = ["pair", "new", "recipient"];
+
+/// Messages to strangers by one number (`Limits::new_contacts_per_day`): so many people new to a sender, half as many
+/// messages to one of them, fifty times as many to one person from everyone. Each at once, and as many back evenly
+/// over a day. `u64::MAX`: no limit.
 pub struct Requests {
-    pub pair: u64,
-    pub recipients: u64,
-    pub per_recipient: u64,
-    /// The hour of the buckets, ms (a load test runs days of use in minutes: shorter).
-    pub hour_ms: u64,
+    pub new_contacts: u64,
     buckets: Mutex<Buckets>,
 }
 
-/// A request bucket, its tokens now and ms per token.
-type Level = ((u8, Vec<u8>), f64, f64);
-
 /// The buckets a request took from (`Requests::reserve`).
 pub struct Reserved(Vec<(u8, Vec<u8>)>);
-
-const SCOPES: [&str; 3] = ["pair", "new", "recipient"];
 
 /// Refund a refused delivery to its local request bucket (its app's).
 pub(crate) struct RequestReservation {
@@ -171,88 +145,66 @@ impl crate::Hub {
 }
 
 impl Requests {
-    pub fn new(pair: u64, recipients: u64, per_recipient: u64, hour_ms: u64) -> Self {
-        Requests { pair, recipients, per_recipient, hour_ms: hour_ms.max(1), buckets: Mutex::default() }
+    pub fn new(new_contacts: u64) -> Self {
+        Requests { new_contacts, buckets: Mutex::default() }
     }
 
-    /// Size and ms per token of a kind of bucket; none: no limit.
-    fn shape(&self, kind: u8) -> Option<(f64, f64)> {
-        let hour = self.hour_ms as f64;
-        let (size, every) = match kind {
-            0 => (self.pair, hour),
-            1 => (self.recipients, 24.0 * hour / self.recipients.max(1) as f64),
-            _ => (self.per_recipient, 24.0 * hour / self.per_recipient.max(1) as f64),
-        };
-        (size != u64::MAX).then_some((size as f64, every))
+    /// What a kind of bucket holds, and gets back a day.
+    fn size(&self, kind: u8) -> f64 {
+        match kind {
+            PAIR => (self.new_contacts / 2).max(1) as f64,
+            NEW => self.new_contacts as f64,
+            _ => self.new_contacts.saturating_mul(50) as f64,
+        }
     }
 
-    /// Tokens in a bucket now (none there: full), and ms per token.
-    fn level(&self, buckets: &Buckets, bucket: &(u8, Vec<u8>), now: u64) -> Option<(f64, f64)> {
-        let (size, every) = self.shape(bucket.0)?;
-        let tokens = buckets
+    /// The ms one token takes to come back.
+    fn every(&self, kind: u8) -> f64 {
+        crate::request::DAY_MS as f64 / self.size(kind).max(1.0)
+    }
+
+    /// Tokens in a bucket now (none there: full).
+    fn tokens(&self, buckets: &Buckets, bucket: &(u8, Vec<u8>), now: u64) -> f64 {
+        let size = self.size(bucket.0);
+        buckets
             .get(bucket)
-            .map_or(size, |(tokens, at)| (tokens + now.saturating_sub(*at) as f64 / every).min(size));
-        Some((tokens, every))
+            .map_or(size, |(tokens, at)| (tokens + now.saturating_sub(*at) as f64 / self.every(bucket.0)).min(size))
     }
 
-    /// The buckets a request counts in, with tokens and ms per token; new recipients' only for one new to the sender.
-    fn levels(&self, buckets: &Buckets, sender: &[u8], recipient: &[u8], now: u64) -> Vec<Level> {
-        let keys = [(0, [sender, recipient].concat()), (1, sender.to_vec()), (2, recipient.to_vec())];
-        let new = self.level(buckets, &keys[0], now).is_none_or(|(tokens, _)| tokens >= self.pair as f64);
-        let counted = keys.into_iter().filter(|(kind, _)| *kind != 1 || new);
-        counted.filter_map(|key| self.level(buckets, &key, now).map(|(tokens, every)| (key, tokens, every))).collect()
-    }
-
-    /// The emptiest bucket of `levels` below one token, and the ms until it has one (`Retry-After`).
-    fn empty(levels: &[Level]) -> Option<(&'static str, u64)> {
-        let mut longest: Option<(&'static str, u64)> = None;
-        for ((kind, _), tokens, every) in levels {
-            let wait = ((1.0 - tokens) * every).ceil() as u64;
-            if *tokens < 1.0 && longest.is_none_or(|(_, longest)| wait > longest) {
-                longest = Some((SCOPES[*kind as usize], wait));
-            }
-        }
-        longest
-    }
-
-    /// `Err` with the empty bucket and the ms until a token (`Retry-After`); takes nothing.
-    pub fn check(&self, sender: &[u8], recipient: &[u8], now: u64) -> Result<(), (&'static str, u64)> {
-        let buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::empty(&self.levels(&buckets, sender, recipient, now)).map_or(Ok(()), Err)
-    }
-
-    /// A request stored: one token from each of its buckets.
-    pub fn take(&self, sender: &[u8], recipient: &[u8], now: u64) {
-        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        for (key, tokens, _) in self.levels(&buckets, sender, recipient, now) {
-            buckets.insert(key, ((tokens - 1.0).max(0.0), now));
-        }
-    }
-
-    /// `check` and `take` at once, before the request is stored: requests sent together cannot all pass one
-    /// token. The buckets taken from, for `give_back` when it is not stored.
+    /// One token from each bucket a request counts in, before it is stored: requests sent together cannot all pass
+    /// one. The buckets taken from, for `give_back` when it is not stored; else none is, and the one that is empty
+    /// longest with the ms until it has a token (`Retry-After`).
     pub fn reserve(&self, sender: &[u8], recipient: &[u8], now: u64) -> Result<Reserved, (&'static str, u64)> {
+        if self.new_contacts == u64::MAX {
+            return Ok(Reserved(Vec::new()));
+        }
         let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        let levels = self.levels(&buckets, sender, recipient, now);
-        if let Some(empty) = Self::empty(&levels) {
+        let mut counted =
+            vec![(PAIR, [sender, recipient].concat()), (NEW, sender.to_vec()), (RECIPIENT, recipient.to_vec())];
+        // Nothing sent to them lately: new to the sender.
+        if self.tokens(&buckets, &counted[0], now) < self.size(PAIR) {
+            counted.retain(|(kind, _)| *kind != NEW);
+        }
+        let empty = counted.iter().filter_map(|bucket| {
+            let missing = 1.0 - self.tokens(&buckets, bucket, now);
+            (missing > 0.0).then(|| (SCOPES[bucket.0 as usize], (missing * self.every(bucket.0)).ceil() as u64))
+        });
+        if let Some(empty) = empty.max_by_key(|(_, wait)| *wait) {
             return Err(empty);
         }
-        let mut taken = Vec::with_capacity(levels.len());
-        for (key, tokens, _) in levels {
-            buckets.insert(key.clone(), ((tokens - 1.0).max(0.0), now));
-            taken.push(key);
+        for bucket in &counted {
+            let tokens = self.tokens(&buckets, bucket, now);
+            buckets.insert(bucket.clone(), (tokens - 1.0, now));
         }
-        Ok(Reserved(taken))
+        Ok(Reserved(counted))
     }
 
     /// A reserved request not stored after all: its tokens back.
     pub fn give_back(&self, reserved: Reserved, now: u64) {
         let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        for key in reserved.0 {
-            if let Some((tokens, _)) = self.level(&buckets, &key, now) {
-                let size = self.shape(key.0).map_or(tokens, |(size, _)| size);
-                buckets.insert(key, ((tokens + 1.0).min(size), now));
-            }
+        for bucket in reserved.0 {
+            let tokens = (self.tokens(&buckets, &bucket, now) + 1.0).min(self.size(bucket.0));
+            buckets.insert(bucket, (tokens, now));
         }
     }
 
@@ -260,8 +212,7 @@ impl Requests {
     pub fn forget_full(&self, now: u64) {
         let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
         buckets.retain(|(kind, _), (tokens, at)| {
-            self.shape(*kind)
-                .is_some_and(|(size, every)| (*tokens + now.saturating_sub(*at) as f64 / every).min(size) < size)
+            *tokens + now.saturating_sub(*at) as f64 / self.every(*kind) < self.size(*kind)
         });
     }
 }
@@ -278,7 +229,7 @@ pub struct ReplayCache {
 type Expiries = HashMap<[u8; 64], u64>;
 
 /// Live signatures one signer may have: 10 minutes of the window at over 3000 requests a minute (a device's budget is
-/// 1200, `signed_per_device_minute`; the operator's bots have none).
+/// 1200, `requests_per_device_minute`; the operator's bots have none).
 pub const REPLAY_PER_SIGNER: usize = 32_768;
 
 impl ReplayCache {
@@ -331,34 +282,39 @@ impl ReplayCache {
 mod tests {
     use super::*;
 
+    /// By default: 20 new people a day, 10 messages to one of them, then one each 2.4 hours.
     #[test]
-    fn requests_refill_evenly_and_a_new_recipient_counts_once() {
-        let r = Requests::new(3, 2, 1000, 3_600_000);
-        let (a, b, c, d) = (&[1u8][..], &[2u8][..], &[3u8][..], &[4u8][..]);
-        for _ in 0..3 {
-            assert_eq!(r.check(a, b, 0), Ok(()));
-            r.take(a, b, 0);
+    fn one_number_bounds_a_sender_to_strangers() {
+        let r = Requests::new(20);
+        let (ann, ben) = (&[1u8][..], &[2u8][..]);
+        for n in 0..10 {
+            assert!(r.reserve(ann, ben, 0).is_ok(), "{n}");
         }
-        assert_eq!(r.check(a, b, 0), Err(("pair", 3_600_000)), "a token an hour");
-        assert_eq!(r.check(a, b, 1_800_000), Err(("pair", 1_800_000)));
-        assert_eq!(r.check(a, b, 3_600_000), Ok(()), "one back after an hour");
-        // b was the first new recipient, c the second; d is past them until one refills.
-        r.take(a, c, 0);
-        assert_eq!(r.check(a, c, 0), Ok(()), "c is no new recipient any more");
-        assert_eq!(r.check(a, d, 0), Err(("new", 43_200_000)));
-        assert_eq!(r.check(b, d, 0), Ok(()), "another sender is not held");
-        r.forget_full(100 * 3_600_000);
+        assert_eq!(r.reserve(ann, ben, 0).err(), Some(("pair", 8_640_000)));
+        assert_eq!(r.reserve(ann, ben, 4_320_000).err(), Some(("pair", 4_320_000)), "the rest of it");
+        assert!(r.reserve(ann, ben, 8_640_000).is_ok(), "one back");
+        // Ben was the first of the day's new ones, and no new one any more.
+        let r = Requests::new(20);
+        for to in 0..20u8 {
+            assert!(r.reserve(ann, &[100 + to], 0).is_ok(), "{to}");
+        }
+        assert_eq!(r.reserve(ann, ben, 0).err(), Some(("new", 4_320_000)), "one back each 1.2 hours");
+        assert!(r.reserve(ann, &[100], 0).is_ok(), "one written to already");
+        assert!(r.reserve(ben, ann, 0).is_ok(), "another sender is not held");
+        r.forget_full(2 * crate::request::DAY_MS);
         assert!(r.buckets.lock().unwrap().is_empty(), "full again: forgotten");
     }
 
     #[test]
-    fn requests_to_one_recipient_refill_over_a_day() {
-        let r = Requests::new(u64::MAX, u64::MAX, 4, 3_600_000);
-        for sender in 0..4u8 {
-            r.take(&[sender], &[9], 0);
+    fn one_person_takes_so_many_requests_a_day_from_everyone() {
+        let r = Requests::new(20);
+        for sender in 0..1000u16 {
+            assert!(r.reserve(&sender.to_be_bytes(), &[9], 0).is_ok(), "{sender}");
         }
-        assert_eq!(r.check(&[7], &[9], 0), Err(("recipient", 6 * 3_600_000)), "a quarter day for a token");
-        assert_eq!(r.check(&[7], &[8], 0), Ok(()));
+        assert_eq!(r.reserve(&[7], &[9], 0).err(), Some(("recipient", 86_400)), "1000 a day");
+        assert!(r.reserve(&[7], &[8], 0).is_ok(), "another person's inbox");
+        let none = Requests::new(u64::MAX);
+        assert!((0..5000).all(|_| none.reserve(&[1], &[2], 0).is_ok()), "no limit");
     }
 
     #[test]
@@ -373,11 +329,42 @@ mod tests {
 
     #[test]
     fn a_byte_bucket_runs_dry_by_size() {
+        let (limiter, hour) = (Limiter::default(), Duration::from_secs(3600));
+        assert!(limiter.take("b".into(), 60, 100, hour).is_ok());
+        assert!(limiter.take("b".into(), 60, 100, hour).is_err(), "40 left");
+        assert!(limiter.take("b".into(), 40, 100, hour).is_ok());
+        assert!(limiter.take("b".into(), u64::MAX - 1, u64::MAX, hour).is_ok(), "no limit");
+        assert!(limiter.take("none".into(), 1, 0, hour).is_err(), "none allowed");
+    }
+
+    /// All 64 outer requests pass before any group size is known. Only paid deliveries may proceed.
+    #[test]
+    fn parallel_groups_cannot_put_a_shared_address_in_debt() {
         let limiter = Limiter::default();
-        assert!(limiter.allow_n("b".into(), 60, 100, Duration::from_secs(3600)));
-        assert!(!limiter.allow_n("b".into(), 60, 100, Duration::from_secs(3600)), "40 left");
-        assert!(limiter.allow_n("b".into(), 40, 100, Duration::from_secs(3600)));
-        assert!(limiter.allow_n("b".into(), u64::MAX - 1, u64::MAX, Duration::from_secs(1)), "no limit");
+        let day = Duration::from_secs(86400); // keep refill below one token during the test
+        for _ in 0..64 {
+            assert!(limiter.allow("wifi".into(), 3000, day));
+        }
+        let accepted = std::thread::scope(|s| {
+            let jobs: Vec<_> =
+                (0..64).map(|_| s.spawn(|| limiter.take("wifi".into(), 98, 3000, day).is_ok())).collect();
+            jobs.into_iter().filter_map(|job| job.join().unwrap().then_some(())).count()
+        });
+        assert_eq!(accepted, 29);
+        assert!(limiter.take("wifi".into(), 94, 3000, day).is_ok());
+        assert!(!limiter.allow("wifi".into(), 3000, day));
+        assert!(limiter.allow("elsewhere".into(), 3000, day));
+    }
+
+    /// One Wi-Fi at midnight: 50 people send 100 Yos each in one moment. With 3000 a minute the first 3000 go at once
+    /// and the last is through after 40 s.
+    #[test]
+    fn a_full_party_waits_less_than_a_minute() {
+        let (limiter, minute) = (Limiter::default(), Duration::from_secs(60));
+        let passed = (0..5000).filter(|_| limiter.allow("party".into(), 3000, minute)).count();
+        assert!((3000..4000).contains(&passed), "{passed}");
+        let wait = limiter.take("party".into(), 5000 - passed as u64, 3000, minute).unwrap_err();
+        assert!(wait <= 40_000, "{wait}");
     }
 
     #[test]
@@ -418,7 +405,7 @@ mod tests {
 
     #[test]
     fn a_reservation_holds_its_token_until_given_back() {
-        let r = Requests::new(1, 20, 1000, 3_600_000);
+        let r = Requests::new(2);
         let (a, b) = (&[1u8][..], &[2u8][..]);
         let first = r.reserve(a, b, 0).expect("a token");
         assert!(r.reserve(a, b, 0).is_err(), "requests sent together share the one token");
