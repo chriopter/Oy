@@ -106,7 +106,7 @@ jobs:
           rm -f out/.gitignore
           # murmur.toml at the repo root from Oy 57da827 on, server/murmur.toml before.
           mt=server/murmur.toml; git cat-file -e "HEAD:murmur.toml" 2>/dev/null && mt=murmur.toml
-          git archive --prefix="oy-deploy-$(git rev-parse --short=7 HEAD)/" -o out/oy-deploy.tar.gz HEAD ops/deploy ops/admin "$mt"
+          git archive --prefix="oy-deploy-$(git rev-parse --short=7 HEAD)/" -o out/oy-deploy.tar.gz HEAD ops/deploy ops/admin "$mt" oy-deploy.example.toml
           ls -la out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -167,7 +167,7 @@ jobs:
             echo
             echo "**Build:** commit $(git rev-parse --short=7 "$GITHUB_SHA"), Murmur $murmur, Rust $rust. \`oy\` and \`oy-client\` are static x86_64 musl binaries (zig $ZIG_VERSION as the C compiler) that run on any Linux libc (the nodes are x86_64). Built by \`.github/workflows/release.yml\`."
             echo
-            echo "**Assets:** $(cd dist && ls | sed 's/.*/`&`/' | paste -sd, - | sed 's/,/, /g'). \`oy-deploy.tar.gz\` holds \`ops/deploy\`, \`ops/admin\` and \`murmur.toml\` at this commit. Check them with \`sha256sum -c SHA256SUMS\`."
+            echo "**Assets:** $(cd dist && ls | sed 's/.*/`&`/' | paste -sd, - | sed 's/,/, /g'). \`oy-deploy.tar.gz\` holds \`ops/deploy\`, \`ops/admin\`, \`murmur.toml\` and \`oy-deploy.example.toml\` at this commit. Check them with \`sha256sum -c SHA256SUMS\`."
             echo
             echo "License: AGPL-3.0-only (Oy links libsignal). Murmur is MIT."
           } > notes.md
