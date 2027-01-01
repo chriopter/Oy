@@ -48,19 +48,6 @@ def test_tailnet_address():
         config.parse({"tailscale": False, "node": [n]})
 
 
-def test_public_service_env(tmp_path):
-    svc = {"public_env": "pins.json", "process": {"main": {"env": {"A": "a"}}}}
-    file = tmp_path / "pins.json"
-    file.write_text('{"B":"b"}')
-    merged = config.relative({"services": svc}, tmp_path)["services"]
-    assert merged["process"]["main"]["env"] == {"A": "a", "B": "b"}
-    assert "public_env" not in merged and svc["process"]["main"]["env"] == {"A": "a"}
-    for bad in ('{"A":"override"}', '{"B":1}', "[]", "broken"):
-        file.write_text(bad)
-        with pytest.raises(SystemExit, match="public_env"):
-            config.relative({"services": svc}, tmp_path)
-
-
 def test_node_defaults_match_explicit_nodes(tmp_path):
     path = tmp_path / "cluster.toml"
     path.write_text("""

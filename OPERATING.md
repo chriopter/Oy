@@ -80,9 +80,6 @@ Keep identity, role, region and mesh addresses on individual nodes. Defaults app
 `tailscale_ip` on a node sets SSH to `root@IP` and both mesh addresses to `IP:mesh_port`.
 For a different SSH user or bind address, use `ssh`, `mesh` and `mesh_listen` instead.
 
-Optional `[services] public_env = "pins.json"` adds public strings to `process.main.env`.
-Use a flat JSON object beside the config. Its values go to every node. Never include secrets.
-
 ```toml
 [node_defaults]
 provider = "vultr"

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import copy
 import ipaddress
-import json
 import os
 import re
 import subprocess
@@ -627,23 +626,6 @@ def relative(raw: dict, base: Path) -> dict:
         raw["app"] = apps
     if isinstance(raw.get("services"), dict):
         svc = dict(raw["services"])
-        if "public_env" in svc:
-            path = svc.pop("public_env")
-            if not isinstance(path, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+\.json", path):
-                raise SystemExit("oy-deploy: [services] public_env: expected a JSON filename beside the config")
-            try:
-                file = base / path
-                if file.is_symlink():
-                    raise ValueError
-                pins = json.loads(file.read_text())
-                main = svc["process"]["main"]
-                env = main.get("env", {})
-                if not isinstance(pins, dict) or not isinstance(env, dict) or pins.keys() & env.keys() or not all(
-                        re.fullmatch("[A-Z_][A-Z_0-9]*", k) and isinstance(v, str) for k, v in pins.items()):
-                    raise ValueError
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                raise SystemExit("oy-deploy: [services] public_env: expected unique public strings for process.main") from None
-            svc["process"] = {**svc["process"], "main": {**main, "env": {**env, **pins}}}
         if isinstance(svc.get("checkout"), str) and svc["checkout"]:
             svc["checkout"] = at(svc["checkout"])
         raw["services"] = svc
