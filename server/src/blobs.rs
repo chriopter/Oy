@@ -567,10 +567,9 @@ async fn admit_upload(
         .blocking(move |hub| {
             // The operator's bot accounts upload without a quota of their own (only the disk's room holds them).
             let quota = match hub.bot(&device.user_id) {
-                Some(_) => crate::config::Limits::unlimited().storage_per_user,
-                None => device.app.config.limits.storage_per_user,
+                Some(_) => crate::config::Limits::unlimited().blob_quota(),
+                None => device.app.config.limits.blob_quota(),
             };
-            let quota = crate::db::BlobQuota::of(quota);
             // One app's blobs at its `totals.blob_bytes`: no more of its uploads, whatever the others leave free.
             if let Some(most) = device.app.config.total_blob_bytes {
                 if hub.db.blob_bytes_of(device.app.name())?.saturating_add(size) > most {

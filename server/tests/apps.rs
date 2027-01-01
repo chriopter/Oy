@@ -413,6 +413,28 @@ async fn t06_blobs_go_by_their_apps_retention() {
     assert_eq!(get(&hub.url, &path([2; 16]), &named("beta")).await, 200, "beta keeps its 30");
 }
 
+/// A full day of separate media transfers, each fetched and acknowledged. Run explicitly, away from UTC midnight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "2000 uploads, downloads and acknowledgements over TCP"]
+async fn two_thousand_fetched_files_fit_a_hundred_mib_and_the_next_is_429() {
+    let mut app = alpha();
+    app.limits.storage_per_user = 100 << 20;
+    let hub = serve(vec![app], |_| {}).await;
+    let phone = Phone::new(&hub.url, "alpha", "Ann").await;
+    let name = named("alpha");
+    let client = reqwest::Client::new();
+    for n in 1u128..=2000 {
+        let id = n.to_be_bytes();
+        let path = blob_path(id);
+        assert_eq!(upload(&hub.url, &phone, id, 65536).await, 201, "upload {n}");
+        let response = client.get(format!("{}{path}", hub.url)).header(api::HEADER_APP, &name).inside().await.unwrap();
+        assert_eq!(response.status(), 200, "fetch {n}");
+        assert_eq!(response.bytes().await.unwrap().len(), 65536);
+        assert_eq!(delete(&hub.url, &path, &name).await, 204, "ack {n}");
+    }
+    assert_eq!(upload(&hub.url, &phone, 2001u128.to_be_bytes(), 64).await, 429);
+}
+
 /// Lowering a quota keeps existing media fetchable. Only the last acknowledgement frees its space.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hundred_mib_after_reload_keeps_media_over_the_new_limit() {
@@ -1076,7 +1098,7 @@ fn files(dir: &std::path::Path) -> (usize, Vec<u64>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t31_an_upload_goes_again_beside_one_that_hangs_and_counts_once() {
     let mut alpha = alpha();
-    alpha.limits.storage_per_user = 1 << 20; // two files a day
+    alpha.limits.blobs_per_user_day = 2;
     let hub = serve(vec![alpha], |_| {}).await;
     let a = Phone::new(&hub.url, "alpha", "Ann").await;
     let payload = vec![9u8; 200_000];
@@ -1093,7 +1115,7 @@ async fn t31_an_upload_goes_again_beside_one_that_hangs_and_counts_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t32_a_third_upload_ends_the_one_silent_longest() {
     let mut alpha = alpha();
-    alpha.limits.storage_per_user = 1 << 20; // two files a day
+    alpha.limits.blobs_per_user_day = 2;
     let mut dir = std::path::PathBuf::new();
     let hub = serve(vec![alpha], |config| dir = config.blobs.dir.clone()).await;
     let a = Phone::new(&hub.url, "alpha", "Ann").await;

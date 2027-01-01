@@ -373,15 +373,6 @@ pub struct BlobQuota {
     pub stored: u64,
 }
 
-impl BlobQuota {
-    /// All of it from one number (`Limits::storage_per_user`): so much waiting, twice that a day, and a file for each
-    /// 512 KiB of it (small ones cost the disk more than their bytes). 1 GiB: 2 GiB and 2048 files a day.
-    pub fn of(storage: u64) -> Self {
-        let files = (storage / (512 * 1024)).clamp(1, u32::MAX.into());
-        BlobQuota { per_day: files as u32, bytes_per_day: storage.saturating_mul(2), stored: storage }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum BlobPut {
     Stored,
@@ -938,10 +929,15 @@ pub fn served_in_mesh(rows: &[(String, String, String)], members: &[String], app
     rows.iter().any(|(node, names, _)| members.contains(node) && names.split(',').any(|name| name == app))
 }
 
-/// The most any app allows one user: what the mesh's upload trigger holds (its `blob_limits`), a last line behind each
-/// app's own quota, which every upload meets first (`blob_quota_left`).
+/// The mesh trigger takes the largest value of each field. Each upload first meets its own app's limits.
 pub fn most_blob_quota<'a>(limits: impl Iterator<Item = &'a crate::config::Limits>) -> BlobQuota {
-    BlobQuota::of(limits.map(|limits| limits.storage_per_user).max().unwrap_or(0))
+    let mut most = BlobQuota { per_day: 0, bytes_per_day: 0, stored: 0 };
+    for quota in limits.map(crate::config::Limits::blob_quota) {
+        most.per_day = most.per_day.max(quota.per_day);
+        most.bytes_per_day = most.bytes_per_day.max(quota.bytes_per_day);
+        most.stored = most.stored.max(quota.stored);
+    }
+    most
 }
 
 fn write_blob_limits(tx: &Transaction<'_>, node: &str, quota: &BlobQuota) -> rusqlite::Result<()> {
@@ -7137,26 +7133,51 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn an_offline_recipient_keeps_a_hundred_mib_full_across_midnight() {
+        let db = Db::open(":memory:").unwrap();
+        register(&db, b"ANN", 1, 1, 0);
+        let quota = crate::config::Limits { storage_per_user: 100 << 20, ..Default::default() }.blob_quota();
+        for n in 1..=10 {
+            let id = [n; 16];
+            assert_eq!(db.put_blob(&[1; 16], &id, 10 << 20, 2, 5, &quota).unwrap(), BlobPut::Stored);
+            assert!(db.blob_ready(&id, 5).unwrap());
+        }
+        let next = |at| db.put_blob(&[1; 16], &[11; 16], 64, 1, at, &quota).unwrap();
+        assert_eq!(db.blobs_stored().unwrap(), 100 << 20);
+        assert_eq!(next(5), BlobPut::Quota);
+        assert_eq!(next(DAY_MS), BlobPut::Quota);
+        for n in 1..=2 {
+            assert!(db.take_blob_get(&[1; 16], DAY_MS, DAY_MS).unwrap().is_some());
+            assert_eq!(next(DAY_MS), BlobPut::Quota);
+            db.ack_blob(&[1; 16], Some(&[n; 16]), DAY_MS, DAY_MS).unwrap();
+        }
+        assert_eq!(next(DAY_MS), BlobPut::Stored);
+    }
+
     /// Last acknowledgements release storage, never the UTC day's upload count or bytes.
     #[test]
-    fn a_hundred_mib_of_storage_allows_two_hundred_files_or_mib_a_day() {
+    fn a_hundred_mib_waiting_still_allows_two_thousand_files_or_two_gib_a_day() {
         let mib = 1 << 20;
-        let quota = BlobQuota::of(100 * mib);
-        assert_eq!((quota.stored, quota.bytes_per_day, quota.per_day), (100 * mib, 200 * mib, 200));
-        for (count, size) in [(200u8, 64), (20, 10 * mib)] {
+        let quota = crate::config::Limits { storage_per_user: 100 * mib, ..Default::default() }.blob_quota();
+        assert_eq!((quota.stored, quota.bytes_per_day, quota.per_day), (100 * mib, 2048 * mib, 2000));
+        for (count, size) in [(2000u128, 64), (256, 8 * mib)] {
             let db = Db::open(":memory:").unwrap();
             register(&db, b"ANN", 1, 1, 0);
-            let put = |n, bytes, now| db.put_blob(&[1; 16], &[n; 16], bytes, 1, now, &quota).unwrap();
+            let put = |n: u128, bytes, now| db.put_blob(&[1; 16], &n.to_be_bytes(), bytes, 1, now, &quota).unwrap();
             for n in 1..=count {
-                let id = [n; 16];
+                let id = n.to_be_bytes();
+                if n == 256 && count == 256 {
+                    assert_eq!(put(n, size + 1, 5), BlobPut::Quota, "one byte over 2 GiB");
+                }
                 assert_eq!(put(n, size, 5), BlobPut::Stored);
                 assert!(db.blob_ready(&id, 5).unwrap());
                 assert_eq!(db.take_blob_get(&id, 5, DAY_MS).unwrap(), Some((size, 5)));
                 assert_eq!(db.ack_blob(&id, None, 5, DAY_MS).unwrap(), Some(5));
             }
             assert_eq!(db.blobs_stored().unwrap(), 0);
-            assert_eq!(put(201, 64, DAY_MS - 1), BlobPut::Quota);
-            assert_eq!(put(201, 64, DAY_MS), BlobPut::Stored);
+            assert_eq!(put(count + 1, 64, DAY_MS - 1), BlobPut::Quota);
+            assert_eq!(put(count + 1, 64, DAY_MS), BlobPut::Stored);
         }
     }
 

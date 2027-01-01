@@ -700,12 +700,12 @@ Status: `404` unknown · `409` devices changed or name/locator/blob id taken · 
 | inbox | 100 per fetch, wait ≤ 60 s, 1000 ids per ack, 4 fetches per device at once; kept 30 days (`envelope_ttl_days`) | `413` over 1000 ids; `429` |
 | push token / storage | 512 B / 60 KiB (each page too; 512 pages, 16 MiB) | `400` / `413` (`507` pages) |
 | blob | 1–128 fetches (1600 with added devices; an open one named 0–1600 later, `fetches=800` beside `open=1` for older hubs), GETs fetches + 3, kept ≤ 30 days (`blob_ttl_days`) | `400` bad count; `404` used up |
-| blobs per user | 1 GiB waiting (`storage_per_user`); per UTC day twice that many bytes and one blob per 512 KiB of storage (2048); 4 uploads at once (256 per node) | `429` |
+| blobs per user | 1 GiB waiting (`storage_per_user`); independently, 2 GiB and 2000 uploads per UTC day; 4 uploads at once (256 per node) | `429` |
 | group | 20 accounts (`group_size`, 2 to 100; only growing past it is refused); a change: ≤ members + `group_size` + 2 actions, one title, one key; title ≤ 256 B sealed | `400` |
 | open attestation challenges / device links | 8192 / 10 000 per app | `429` / `503` |
 | disk | < 1 GiB free (`db_min_free_bytes`): deliveries and new groups | `507` |
 
-With N = 100 the three request buckets hold 100, 10 and 1000 respectively. With 100 MiB storage a user may upload 200 MiB and 200 files per UTC day. Lowering storage MUST leave existing media fetchable. A GET alone frees no space. The last acknowledgement or expiry frees waiting bytes without refunding either daily quota. Uploads exceeding any quota get `429`.
+With N = 100 the three request buckets hold 100, 10 and 1000 respectively. With 100 MiB waiting capacity the daily ceilings remain 2 GiB and 2000 files. Stricter legacy upload limits still apply. Lowering storage MUST leave existing media fetchable. A GET alone frees no space. The last acknowledgement or expiry frees waiting bytes without refunding either daily quota. Uploads exceeding any quota get `429`.
 
 New accounts per IP count mesh-wide: each registration adds one to a synced count per UTC day of a 16-bit bucket of its address (a hash with the app and day; never the address, each bucket some 65 000 IPv4 addresses), checked against this node's copy, so a few registrations at once can pass before the others' arrive. Every other rate is a node's own: Cloudflare sends an address to the nodes near it, so one address mostly meets one node; at worst it gets the limit at each node it reaches, and a restart resets a node's counts. Sharing them would cost a write through the leader per request (or a periodic exchange of counts); for requests, at 3000/min, that is not worth it.
 

@@ -211,15 +211,16 @@ mod tests {
     use std::sync::Arc;
 
     /// The mesh's upload trigger holds the most any app allows a user; each app's own quota is checked before it.
-    /// A day's uploads follow from the one number.
+    /// Waiting storage and the two daily ceilings are independent.
     #[test]
     fn the_meshs_blob_limits_are_the_most_any_app_allows() {
         use crate::config::Limits;
-        let small = Limits { storage_per_user: 5 << 20, ..Limits::default() };
-        let most = crate::db::most_blob_quota([&small, &Limits::default()].into_iter());
-        assert_eq!((most.per_day, most.bytes_per_day, most.stored), (2048, 2 << 30, 1 << 30));
-        let own = crate::db::BlobQuota::of(small.storage_per_user);
-        assert_eq!((own.per_day, own.bytes_per_day, own.stored), (10, 10 << 20, 5 << 20));
+        let small = Limits { storage_per_user: 5 << 20, blobs_per_user_day: 5, ..Limits::default() };
+        let big = Limits { blob_bytes_per_user_day: 1234, ..Limits::default() };
+        let most = crate::db::most_blob_quota([&small, &big].into_iter());
+        assert_eq!((most.per_day, most.bytes_per_day, most.stored), (2000, 2 << 30, 1 << 30));
+        let own = small.blob_quota();
+        assert_eq!((own.per_day, own.bytes_per_day, own.stored), (5, 2 << 30, 5 << 20));
     }
 
     /// Test 15 of the two-app series, by the mesh's rows: during a rolling reload, a node that does not know an app

@@ -2635,7 +2635,7 @@ mod tests {
         };
         let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
         hub.db.register("yo", b"LEO", "LEO", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
-        let (quota, blob) = (db::BlobQuota::of(config.limits.storage_per_user), ([7; 16], 5));
+        let (quota, blob) = (config.limits.blob_quota(), ([7; 16], 5));
         assert_eq!(hub.db.put_blob(&[1; 16], &blob.0, 16, 1, blob.1, &quota).unwrap(), db::BlobPut::Stored);
         let (file, incoming) = hub.blobs.incoming().unwrap();
         drop(file);

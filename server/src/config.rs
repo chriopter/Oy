@@ -39,8 +39,10 @@ pub struct Limits {
     pub envelope_ttl_days: u64,
     /// A blob not fetched by all its devices is deleted after this long (spec 4.3).
     pub blob_ttl_days: u64,
-    /// Bytes of one user's photos and videos waiting for their fetches, at any time; what they upload a day (UTC)
-    /// follows from it (`BlobQuota::of`).
+    /// UTC upload ceilings, independent of waiting bytes. Older files may specify tighter limits.
+    pub blobs_per_user_day: u32,
+    pub blob_bytes_per_user_day: u64,
+    /// Bytes of one user's photos and videos waiting for their fetches, at any time.
     pub storage_per_user: u64,
     /// Requests with a body read and handled at once from one address (`admit`, of `READING_AT_ONCE`): beyond,
     /// `503` for that address only. The server's own services pass.
@@ -49,6 +51,8 @@ pub struct Limits {
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
+const UPLOADS_PER_DAY: u32 = 2000;
+const UPLOAD_BYTES_PER_DAY: u64 = 2 * GIB;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -64,6 +68,8 @@ impl Default for Limits {
             new_contacts_per_day: oyip::net::limits::NEW_RECIPIENTS as u64,
             envelope_ttl_days: 30,
             blob_ttl_days: 30,
+            blobs_per_user_day: UPLOADS_PER_DAY,
+            blob_bytes_per_user_day: UPLOAD_BYTES_PER_DAY,
             storage_per_user: GIB,
             reading_per_ip: 64,
         }
@@ -71,6 +77,14 @@ impl Default for Limits {
 }
 
 impl Limits {
+    pub fn blob_quota(&self) -> crate::db::BlobQuota {
+        crate::db::BlobQuota {
+            per_day: self.blobs_per_user_day,
+            bytes_per_day: self.blob_bytes_per_user_day,
+            stored: self.storage_per_user,
+        }
+    }
+
     /// No rate limit worth the name: for load tests from one address.
     pub fn unlimited() -> Self {
         Limits {
@@ -360,6 +374,9 @@ pub struct LimitsSection {
     pub requests_per_device_minute: Option<u32>,
     #[serde(alias = "request_recipients_per_sender")]
     pub new_contacts_per_day: Option<u64>,
+    // Legacy keys can only tighten the fixed daily limits.
+    pub blobs_per_user_day: Option<u32>,
+    pub blob_bytes_per_user_day: Option<u64>,
     #[serde(alias = "blob_bytes_stored_per_user")]
     pub storage_per_user: Option<u64>,
     pub max_pending_per_device: Option<u32>,
@@ -381,7 +398,7 @@ fn server_limits<'de, D: serde::Deserializer<'de>>(input: D) -> Result<LimitsSec
 }
 
 /// Limits up to 0.10 that follow from the others now, or are fixed.
-const GONE: [&str; 11] = [
+const GONE: [&str; 9] = [
     "lookup_per_device_day",
     "recipient_bytes_burst",
     "recipient_bytes_per_hour",
@@ -391,8 +408,6 @@ const GONE: [&str; 11] = [
     "push_backlog_interval_s",
     "requests_per_pair",
     "requests_per_recipient",
-    "blobs_per_user_day",
-    "blob_bytes_per_user_day",
 ];
 
 /// The keys of a `LimitsSection` that are none of its fields.
@@ -420,6 +435,12 @@ impl LimitsSection {
         limits.requests_per_device_minute =
             self.requests_per_device_minute.unwrap_or(limits.requests_per_device_minute);
         limits.new_contacts_per_day = self.new_contacts_per_day.unwrap_or(limits.new_contacts_per_day);
+        if let Some(files) = self.blobs_per_user_day {
+            limits.blobs_per_user_day = limits.blobs_per_user_day.min(files);
+        }
+        if let Some(bytes) = self.blob_bytes_per_user_day {
+            limits.blob_bytes_per_user_day = limits.blob_bytes_per_user_day.min(bytes);
+        }
         limits.storage_per_user = self.storage_per_user.unwrap_or(limits.storage_per_user);
         limits.max_pending_per_device = self.max_pending_per_device.unwrap_or(limits.max_pending_per_device);
     }
@@ -898,6 +919,35 @@ mod tests {
         assert_eq!((kept.requests_per_ip_minute, kept.new_contacts_per_day), (3000, 20), "none set: the defaults");
         assert!(read("anonymous_per_ip = 1").unwrap_err().to_string().contains("unknown field `anonymous_per_ip`"));
         assert!(read("requests_per_ip_minute = 1\nanonymous_per_ip_minute = 1").is_err(), "one limit, twice");
+    }
+
+    #[test]
+    fn legacy_upload_quotas_can_only_tighten_the_daily_limits() {
+        let file: HubConfigFile = toml::from_str(
+            r#"
+            [limits]
+            storage_per_user = 104857600
+            [apps.small.limits]
+            blobs_per_user_day = 12
+            blob_bytes_per_user_day = 4000000
+            blob_bytes_stored_per_user = 3000000
+            [apps.large.limits]
+            blobs_per_user_day = 5000
+            blob_bytes_per_user_day = 4294967296
+        "#,
+        )
+        .unwrap();
+        let mut defaults = Limits::default();
+        file.limits.apply(&mut defaults);
+        for (name, expected) in [("small", (12, 4_000_000, 3_000_000)), ("large", (2000, 2 * GIB, 100 * MIB))] {
+            let mut limits = defaults.clone();
+            file.apps[name].limits.apply(&mut limits);
+            let quota = limits.blob_quota();
+            assert_eq!((quota.per_day, quota.bytes_per_day, quota.stored), expected);
+        }
+        for wrong in ["blobs_per_user_day = -1", "blob_bytes_per_user_day = 'large'"] {
+            assert!(toml::from_str::<LimitsSection>(wrong).is_err());
+        }
     }
 
     #[test]

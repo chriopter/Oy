@@ -14,7 +14,7 @@ accounts_per_ip_per_day = 10
 # requests_per_ip_minute = 3000       # one bucket for all apps, as large as the largest any names
 # requests_per_device_minute = 1200
 new_contacts_per_day = 20             # new people a sender writes to; 10 messages to one, 1000 to one from all
-# Sizes: bytes of photos a person has waiting (twice that a day), and envelopes one device holds; a full one gets no
+# Sizes: bytes of photos a person has waiting (daily uploads: 2 GiB and 2000 files), and envelopes one device holds; a full one gets no
 # copy, its account's others do.
 storage_per_user = 1073741824
 # max_pending_per_device = 15000

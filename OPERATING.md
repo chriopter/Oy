@@ -521,12 +521,14 @@ Three limits and two sizes, in `[limits]` for the server and every app, in `[app
 | `requests_per_ip_minute` | 3000 | requests by address, at each node; one count for all apps, by the largest any names |
 | `requests_per_device_minute` | 1200 | signed requests of one device, at each node |
 | `new_contacts_per_day` | 20 | messages to strangers: new people a sender writes to; half as many messages to one (at least 1, at most 10), fifty times as many to one from everyone (at most 1000) |
-| `storage_per_user` | 1 GiB | bytes of photos and videos a person has waiting; twice that a day |
+| `storage_per_user` | 1 GiB | bytes of photos and videos a person has waiting; independent of daily uploads |
 | `max_pending_per_device` | 15000 | envelopes one device holds |
 
 For example, `new_contacts_per_day = 100` allows 100 new people, 10 messages to one and 1000 to one from everyone.
-Those buckets refill evenly over a day. `storage_per_user = 104857600` allows 100 MiB waiting, 200 MiB and 200 files
-uploaded per UTC day. Lowering it keeps existing files available. New uploads get `429` until they fit all three
+Those buckets refill evenly over a day. `storage_per_user = 104857600` allows 100 MiB waiting. Each user may
+upload up to 2 GiB and 2000 files per UTC day regardless of waiting capacity. Earlier `blobs_per_user_day` and
+`blob_bytes_per_user_day` values still apply if stricter; larger values are capped at 2000 and 2147483648.
+Lowering storage keeps existing files available. New uploads get `429` until they fit all three
 limits. A download alone frees no space: the last acknowledgement or expiry does. Neither refunds daily uploads.
 
 The names up to 0.10 load too: `anonymous_per_ip_minute`, `signed_per_device_minute`, `request_recipients_per_sender`,
