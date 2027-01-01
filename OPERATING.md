@@ -71,6 +71,17 @@ every step with `sudo -n`.
 Every step is an idempotent shell snippet: after a failure, fix the cause and run the same command again.
 Once done, oy-deploy prints the `[[node]]` entry to add to your config.
 
+### Credentials and app defaults
+
+`oy-deploy` 0.10.6+ accepts `op://vault/item/field` references in `operator_key`, `service_seed`,
+`tailscale_auth_key`, `[provider.NAME] token`, `[cloudflare] token`, `[ingress] token` and `[backup] offsite_conf`.
+It runs `op read` locally only when needed. Use either the reference or the corresponding `*_command`.
+For an existing tunnel, `[ingress] token_from = "hub-1"` reads its connector token over root SSH from that
+ingress node. Keep the source online until another node takes over.
+
+Omit `section` when the app is configured inline. Oy looks for `NAME/server.cert` and `NAME/zk.params`
+by default. The `yo` app also has built-in defaults for `alert`, `sound`, `category` and `data_key`.
+
 ### Shared node settings
 
 With `oy-deploy` 0.10.6 or later, put common settings in `[node_defaults]` once per network.

@@ -33,9 +33,47 @@ def test_defaults():
 def test_root_example():
     s = config.load(str(Path(__file__).resolve().parents[3] / "oy-deploy.example.toml"))
     assert len(s.nodes) == s.voters == 3
+    assert s.operator_key_command == ["op", "read", "op://Example/Operator/signing-key"]
+    assert s.apps[0].sections() == [] and s.apps[0].files() == ["server.cert", "zk.params"]
+    assert s.apps[0].table()["limits"] == {"group_size": 20}
     for i, n in enumerate(s.nodes, 11):
         assert n.mesh == n.mesh_listen == f"100.64.0.{i}:7400"
         assert n.ssh == f"root@100.64.0.{i}"
+
+
+def test_secret_references_match_commands():
+    ref = "op://Example/Network keys/Section/Key"
+    cmd = ["op", "read", ref]
+    s = config.parse(dict(operator_key=ref, service_seed=ref, tailscale_auth_key=ref,
+                          provider={"vultr": dict(token=ref, tags=["sample"])},
+                          backup=dict(remote="local", recipients="sample", offsite_conf=ref),
+                          ingress=dict(token=ref),
+                          cloudflare=dict(account="abc", zone="example.org", tunnel="sample", token=ref,
+                                          routes=[dict(hostname="hub.example.org", port=8080)])))
+    assert s.operator_key_command == s.service_seed_command == s.tailscale_auth_key_command == cmd
+    assert s.providers["vultr"].token_command == s.backup.offsite_conf_command == cmd
+    assert s.ingress.token_command == s.cloudflare.token_command == cmd
+
+
+@pytest.mark.parametrize("ref", ["plain", "op://item", "op://a/b/c\nextra", ["cmd"], None])
+def test_bad_reference_never_printed(ref):
+    with pytest.raises(SystemExit, match="expected op://") as error:
+        config.parse({"operator_key": ref})
+    assert str(ref) not in str(error.value)
+
+
+def test_connector_source():
+    node = dict(id="hub-1", zone="eu", tailscale_ip="100.64.0.11", ingress=True)
+    raw = dict(node=[node], ingress={"token_from": "hub-1"})
+    assert config.parse(raw).ingress.token_command == [
+        "ssh", "root@100.64.0.11", "cat /etc/cloudflared/cloudflared-oy.token"]
+    for change in (dict(ingress=False), dict(planned=True)):
+        with pytest.raises(SystemExit, match="token_from"):
+            config.parse({**raw, "node": [{**node, **change}]})
+    with pytest.raises(SystemExit, match="token_from"):
+        config.parse({**raw, "ingress": dict(token_from="hub-1", token="op://a/b/c")})
+    with pytest.raises(SystemExit, match="one credential source"):
+        config.parse(dict(operator_key="op://a/b/c", operator_key_command=["other"]))
 
 
 def test_tailnet_address():

@@ -670,22 +670,50 @@ def configured_nodes(defaults: dict, entries: list, port: int, tailscale: bool) 
     return nodes
 
 
+def secret_refs(table: dict, *keys: str) -> dict:
+    """Translate 1Password references without reading secrets during config loading."""
+    out = dict(table)
+    for key in keys:
+        if key not in out:
+            continue
+        ref = out.pop(key)
+        if not isinstance(ref, str) or not re.fullmatch(r"op://[^/\r\n]+/[^/\r\n]+/[^/\r\n]+(?:/[^/\r\n]+)?", ref):
+            raise SystemExit(f"oy-deploy: {key}: expected op://vault/item/field")
+        if key + "_command" in out or key + "_file" in out:
+            raise SystemExit(f"oy-deploy: {key}: choose one credential source")
+        out[key + "_command"] = ["op", "read", ref]
+    return out
+
+
+def parse_ingress(table: dict, nodes: list[Node]) -> Ingress:
+    values = secret_refs(table, "token")
+    if "token_from" in values:
+        source = values.pop("token_from")
+        node = next((n for n in nodes if n.id == source and n.ingress and not n.planned), None)
+        unit = values.get("unit", Ingress.unit)
+        if (not node or not node.ssh.startswith("root@") or "token_command" in values
+                or values.get("mode", "token") != "token" or not re.fullmatch(r"[a-z0-9-]+", unit)):
+            raise SystemExit("oy-deploy: [ingress] token_from needs one active ingress node with root SSH")
+        values["token_command"] = ["ssh", node.ssh, f"cat /etc/cloudflared/{unit}.token"]
+    return Ingress(**values)
+
+
 def parse(raw: dict) -> Settings:
     from .cloudflare import parse_cloudflare
     from .provider import Provider
-    raw = dict(raw)
+    raw = secret_refs(raw, "operator_key", "service_seed", "tailscale_auth_key")
     # [secrets.*]: where each secret lives (references for the operator, never values); oy-deploy reads none of it.
     raw.pop("secrets", None)
     # [apps.NAME]: this network's values for an app, over its [[app]] section; only with an [[app]] of that name.
     values = raw.pop("apps", {})
     nodes = configured_nodes(raw.get("node_defaults", {}), raw.pop("node", []),
                              raw.get("mesh_port", Settings.mesh_port), raw.get("tailscale", Settings.tailscale))
-    apps = [App(**a, values=values.get(a.get("name"), {})) for a in raw.pop("app", [])]
-    backup = Backup(**raw.pop("backup")) if "backup" in raw else None
+    apps = [App(**{"section": [], **a}, values=values.get(a.get("name"), {})) for a in raw.pop("app", [])]
+    backup = Backup(**secret_refs(raw.pop("backup"), "offsite_conf")) if "backup" in raw else None
     services = parse_services(raw.pop("services")) if "services" in raw else None
-    providers = {name: Provider(name=name, **p) for name, p in raw.pop("provider", {}).items()}
-    ingress = Ingress(**raw.pop("ingress")) if "ingress" in raw else None
-    cloudflare = parse_cloudflare(raw.pop("cloudflare")) if "cloudflare" in raw else None
+    providers = {name: Provider(name=name, **secret_refs(p, "token")) for name, p in raw.pop("provider", {}).items()}
+    ingress = parse_ingress(raw.pop("ingress"), nodes) if "ingress" in raw else None
+    cloudflare = parse_cloudflare(secret_refs(raw.pop("cloudflare"), "token")) if "cloudflare" in raw else None
     try:
         relay = Relay(**raw.pop("relay")) if "relay" in raw else None
     except TypeError as e:
