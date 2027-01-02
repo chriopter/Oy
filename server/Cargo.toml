@@ -67,7 +67,7 @@ subtle = "=2.6.1"
 regex = "=1.13.2"
 unicode-normalization = "=0.1.26"
 
-hyper-util = { version = "=0.1.22", features = ["tokio", "client-legacy", "http1"] }
+hyper-util = { version = "=0.1.23", features = ["tokio", "client-legacy", "http1"] }
 
 [dev-dependencies]
 ohttp = { version = "=0.9.0", default-features = false, features = ["client", "server", "rust-hpke"] }
