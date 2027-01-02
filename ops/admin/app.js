@@ -1019,14 +1019,16 @@ const meshGlobeCard = (root) => {
     sumEl.firstChild.replaceChildren(unit(mk("b", null, fmt(t.yos)), " Yos"),
       unit(mk("b", null, t.gb == null ? "–" : t.gb.toFixed(1)), " GB"), mk("span", "span", G.view.span));
     const regions = MESH_REGIONS.filter(([r]) => t.regions?.[r]);
-    detail.replaceChildren(mk("div", null, G.view.span), unit("Ping p90 ", mk("b", null, `${fmt(t.ping)} ms`)),
+    detail.replaceChildren(mk("div", null, G.view.pingSpan), unit("Ping p90 ", mk("b", null, `${fmt(t.ping)} ms`)),
       ...regions.map(([r, label]) => unit(`${label} `, mk("b", null, `${fmt(t.regions[r][2])} ms`))));
     if (t.km) detail.append(mk("div", null, "CF → node · p50 / p90 / p99"), mk("b", null, `${t.km.slice(1).map(fmt).join(" / ")} km`));
     layout();
     const key = JSON.stringify([G.nodes.map((n) => [n.id, n.state, n.role, n.yos, n.city]), t.yos]);
     if (key === drawnRow) return;
     drawnRow = key;
+    const focused = hubsEl.contains(document.activeElement) ? document.activeElement.dataset.id : null;
     hubsEl.replaceChildren(...G.nodes.map(hubCol));
+    if (focused) [...hubsEl.children].find((c) => c.dataset.id === focused)?.focus({ preventScroll: true });
     hubsEl.classList.toggle("dim", !!G.hot);
   };
 

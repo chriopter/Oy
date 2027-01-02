@@ -100,6 +100,8 @@ class BrowserTests(unittest.TestCase):
                     self.assertIn("GB", mh["text"])
                     self.assertIn("CF → node", mh["details"])
                     self.assertIn("Ping p90", mh["details"])
+                    if key == "live -1":
+                        self.assertTrue(mh["details"].startswith("last full hour"))
                     self.assertIn("%", s["nodeLine"])
                     self.assertNotIn("p90", mh["text"] + s["nodeLine"])
                 caps = {c["id"]: c for c in s["cards"]}
