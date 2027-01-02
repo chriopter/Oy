@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 # Dependencies are pinned exactly: an upgrade is a deliberate change of this file.
 tls_codec = { version = "=0.5.0", features = ["derive"] }
 # The one migration from the Ed25519 keys of before (an Edwards point to its Montgomery form): libsignal's version.
-curve25519-dalek = "=5.1.0"
+curve25519-dalek = "=5.1.1"
 sha2 = "=0.11.3"
 chacha20poly1305 = "=0.11.0"
 zeroize = "=1.9.2"
@@ -19,9 +19,9 @@ getrandom = { version = "=0.4.4", features = ["std"] }
 base64 = "=0.23.1"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["raw_value"] }
-thiserror = "=2.0.21"
+thiserror = "=2.0.27"
 toml = "=1.2.3+spec-1.1.0"
-tokio = { version = "=1.55.0", features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
+tokio = { version = "=1.55.1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
 axum = "=0.8.9"
 # fallible_uint: u64 columns (times, counts), behind a feature since rusqlite 0.35.
 rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
@@ -42,7 +42,7 @@ libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.110
 libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.110.0" }
 # Its AES-256-CBC and HMAC-SHA256 for opening one sender-key message by its step's key alone (spec 3.4).
 signal-crypto = { git = "https://github.com/signalapp/libsignal", tag = "v0.110.0" }
-async-trait = "=0.1.92"
+async-trait = "=0.1.95"
 # The client core for Swift and Kotlin (oy-client, feature ffi).
 uniffi = "=0.33.0"
 # Pinned to 0.9: libsignal (v0.110.0) takes rand 0.9 RNGs; rand 0.10's rng() does not fit its CryptoRng bound.
