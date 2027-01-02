@@ -94,11 +94,16 @@ class BrowserTests(unittest.TestCase):
                 if mh is not None and key.startswith("live"):
                     self.assertEqual(mh["out"], [], "the Mesh header within its card")
                     self.assertFalse(mh["cut"], "the Mesh header not cut off")
-                    self.assertTrue(mh["clear"] and mh["below"], f"the globe starts under the wrapped header: {mh['sumBottom']} > {mh['zoneTop']}")
-                    self.assertEqual(mh["lines"], 3, "three lines: Yos · p90 · storage; the regions' ping p90; CF → node")
-                    self.assertIn("CF → node p90", mh["text"])
-                    self.assertIn("Ping p90", mh["text"])
-                    self.assertTrue(s["nodeLine"].startswith("p90 "), s["nodeLine"])
+                    self.assertTrue(mh["clear"] and mh["below"], f"the globe starts under the header: {mh['sumBottom']} > {mh['zoneTop']}")
+                    self.assertLessEqual(mh["height"], 24)
+                    self.assertIn("Yos", mh["text"])
+                    self.assertIn("GB", mh["text"])
+                    self.assertIn("CF → node", mh["details"])
+                    self.assertIn("Ping p90", mh["details"])
+                    if key == "live -1":
+                        self.assertTrue(mh["details"].startswith("last full hour"))
+                    self.assertIn("%", s["nodeLine"])
+                    self.assertNotIn("p90", mh["text"] + s["nodeLine"])
                 caps = {c["id"]: c for c in s["cards"]}
                 self.assertEqual([caps[i]["cap"] for i in ("delivery-rows", "uc-rows", "acc-rows", "grp-pr")],
                                  ["Performance", "Users", "Accounts & security", "Problems & operations"])

@@ -531,7 +531,7 @@ const meshGlobeCard = (root) => {
     const natural = big ? Math.round(clamp(W * 0.6, 380, 470)) + (rows - 1) * 78 : Math.round(Math.max(300, W * 0.72)) + (rows - 1) * 66;
     // The card's whole height where its row is higher (another card taller), up to half as much again.
     const H = Math.round(clamp(room, natural, natural * 1.5));
-    const hubH = (big ? 74 : 62) * rows, zoneTop = headH + 4, hubTop = H - hubH, zoneBottom = hubTop - 6;
+    const hubH = (big ? 60 : 52) * rows + (rows - 1) * 10, zoneTop = headH + 4, hubTop = H - hubH, zoneBottom = hubTop - 6;
     const R = Math.min((zoneBottom - zoneTop) / 2 / 1.1, (W - 40) / 2 / 1.12);
     return { W, H, natural, big, cols, cx: W / 2, cy: (zoneTop + zoneBottom) / 2 + R * 0.04, R, zone: { top: zoneTop, bottom: zoneBottom }, hubTop };
   };
@@ -983,45 +983,52 @@ const meshGlobeCard = (root) => {
     const bar = mk("div", "bar"), fill = mk("i");
     bar.append(fill);
     if (!hasStats(n)) {
-      c.append(mk("div", "pc", "–"), bar, mk("div", `m ${stateCls(n.state)}`, n.state === "down" ? "not reachable" : n.state === "loading" ? "loading…" : "no node stats"));
+      c.append(mk("div", `m ${stateCls(n.state)}`, n.state === "down" ? "not reachable" : n.state === "loading" ? "loading…" : "no node stats"), bar);
     } else {
       const share = G.total.yos ? (100 * (n.yos || 0)) / G.total.yos : null, pc = mk("div", "pc", share == null ? "–" : `${share.toFixed(0)}%`);
-      pc.append(mk("small", null, fmt(n.yos)));
+      c.setAttribute("aria-label", `${n.city}: ${stateText(n.state)}, ${pc.textContent}, ${fmt(n.yos)} Yos`);
       fill.style.width = `${share || 0}%`;
-      const m = mk("div", "m");
-      m.append("p90 ", mk("b", null, n.pingP90 == null ? "–" : fmt(n.pingP90)), " ms · ", mk("b", null, n.gb == null ? "–" : n.gb.toFixed(1)), " GB");
-      c.append(pc, bar, m);
+      c.append(pc, bar);
     }
-    c.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") setHot(n.id); });
-    c.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse" && !NC.id) setHot(null); });
+    c.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse" && !NC.sheet && !NC.pinned) NC.open(n.id, false); });
+    c.addEventListener("pointerleave", () => { if (!NC.pinned && NC.id === n.id) NC.closeSoon(); });
     c.addEventListener("click", () => { focusNode(n.id); NC.open(n.id, true); });
     c.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); focusNode(n.id); NC.open(n.id, true); } });
     if (n.id === G.hot) c.classList.add("hot");
     return c;
   };
   let drawnRow = "";
-  // Up to three short lines, each wrapping between whole units (9 Dec: one line, cut off; 20 Dec: the distance and the
-  // regions apart, no lone "p90" between them): Yos · p90 · storage and the range; how far requests travel from their
-  // Cloudflare data centre to the node (p90, the hover p50 / p90 / p99); the ping p90 per region.
+  // Keep the summary control mounted across live updates so focus and open details survive.
+  const info = mk("button", "mg-info", "i"), detail = mk("div", "mg-detail");
+  info.type = "button";
+  info.setAttribute("aria-label", "Mesh latency and distance");
+  detail.id = "mesh-latency";
+  info.setAttribute("aria-controls", detail.id);
+  const showDetail = (open) => {
+    detail.hidden = !open;
+    info.setAttribute("aria-expanded", String(open));
+  };
+  showDetail(false);
+  info.addEventListener("click", () => showDetail(detail.hidden));
+  info.addEventListener("blur", () => showDetail(false));
+  info.addEventListener("keydown", (e) => { if (e.key === "Escape") showDetail(false); });
   const unit = (...parts) => { const u = mk("span", "mg-u"); u.append(...parts); return u; };
   const renderRow = () => {
-    const t = G.total, l1 = mk("div", "mg-l1"), l2 = mk("div", "mg-l2 mg-dots"), l3 = mk("div", "mg-l2"), main = mk("span", "mg-main");
-    main.append(unit(mk("b", null, fmt(t.yos)), " Yos"), unit("p90 ", mk("b", null, t.ping == null ? "–" : fmt(t.ping)), " ms"),
-      unit(mk("b", null, t.gb == null ? "–" : t.gb.toFixed(1)), " GB"));
-    l1.append(main, mk("span", "span", G.view.span));
+    const t = G.total;
+    if (!sumEl.contains(info)) sumEl.append(mk("div", "mg-main"), info, detail);
+    sumEl.firstChild.replaceChildren(unit(mk("b", null, fmt(t.yos)), " Yos"),
+      unit(mk("b", null, t.gb == null ? "–" : t.gb.toFixed(1)), " GB"), mk("span", "span", G.view.span));
     const regions = MESH_REGIONS.filter(([r]) => t.regions?.[r]);
-    if (regions.length) l2.append(mk("span", "mg-lab", "Ping p90"), ...regions.map(([r, label]) => unit(`${label} `, mk("b", null, fmt(t.regions[r][2])))), mk("span", "mg-lab", "ms"));
-    if (t.km) {
-      const d = unit("CF → node p90 ", mk("b", null, fmt(t.km[2])), " km");
-      d.title = `Cloudflare entry to node, p50 / p90 / p99: ${fmt(t.km[1])} / ${fmt(t.km[2])} / ${fmt(t.km[3])} km`;
-      l3.append(d);
-    }
-    sumEl.replaceChildren(l1, ...[l2, l3].filter((l) => l.childElementCount));
+    detail.replaceChildren(mk("div", null, G.view.pingSpan), unit("Ping p90 ", mk("b", null, `${fmt(t.ping)} ms`)),
+      ...regions.map(([r, label]) => unit(`${label} `, mk("b", null, `${fmt(t.regions[r][2])} ms`))));
+    if (t.km) detail.append(mk("div", null, "CF → node · p50 / p90 / p99"), mk("b", null, `${t.km.slice(1).map(fmt).join(" / ")} km`));
     layout();
-    const key = JSON.stringify([G.nodes.map((n) => [n.id, n.state, n.role, n.yos, n.pingP90, n.gb && n.gb.toFixed(1), n.city]), t.yos]);
+    const key = JSON.stringify([G.nodes.map((n) => [n.id, n.state, n.role, n.yos, n.city]), t.yos]);
     if (key === drawnRow) return;
     drawnRow = key;
+    const focused = hubsEl.contains(document.activeElement) ? document.activeElement.dataset.id : null;
     hubsEl.replaceChildren(...G.nodes.map(hubCol));
+    if (focused) [...hubsEl.children].find((c) => c.dataset.id === focused)?.focus({ preventScroll: true });
     hubsEl.classList.toggle("dim", !!G.hot);
   };
 
